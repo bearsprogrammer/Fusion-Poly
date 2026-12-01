@@ -5,15 +5,19 @@ import numpy as np
 
 class CTMotionPrediction:
     def __init__(self):
-        pass
+        self.dynamics = None
+        self.solver = None
+
     def predict(self,
-                query_timestamp: int,
-                state_timestamp: int,
-                is_key_frame: bool,
-                state: np.matrix,
-                )-> None:
-        print("for CT Motion prediction")
+                state,
+                state_timestamp_us: int,
+                query_timestamp_us: int,
+                )-> dict:
 
-        delta_t_sec = (query_timestamp - state_timestamp) * 1e-6
+        for value in (state_timestamp_us, query_timestamp_us):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+                raise TypeError("Timestamp must be integer microseconds")
 
-        pass
+        t0_us = int(state_timestamp_us)
+        tq_us = int(query_timestamp_us)
+

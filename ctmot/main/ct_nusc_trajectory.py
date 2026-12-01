@@ -7,17 +7,28 @@ In general, Poly-MOT combines count-based and confidence-based strategy to manag
 Specifically, we use the count-based strategy to initialize and unregister trajectories, while using the 
 score-based strategy to penalize mismatched trajectories
 """
+from numbers import Integral
 from tracking.nusc_life_manage import LifeManagement
 from tracking.nusc_score_manage import ScoreManagement
 from tracking.nusc_geometry_manage import GeometryManagement
 from motion_module.nusc_object import FrameObject
 from motion_module.kalman_filter import LinearKalmanFilter, ExtendKalmanFilter, IEKF
+from ctmot.main.ct_motion import CTMotionPrediction
 
 
 class Trajectory:
     def __init__(self, timestamp: int, config: dict, track_id: int, det_infos: dict):
         # init basic infos
         self.timestamp = timestamp
+
+        # The initial filter state represents the birth detection's time.
+        # `timestamp` above remains the frame index used by legacy managers.
+
+        state_time = det_infos['det_3d_timestamp_us']
+        if isinstance(state_time, bool) or not isinstance(state_time, Integral):
+            raise TypeError('Track birth requires an integer det_3d_timestamp_us')
+        self.state_timestamp_us = int(state_time)
+
         self.cfg, self.tracking_id, self.class_label = config, track_id, det_infos['np_array'][-1]
         # manage tracklet's attribute
         self.life_management = LifeManagement(timestamp, config, self.class_label)
@@ -28,15 +39,17 @@ class Trajectory:
         assert KF_type in ['LinearKalmanFilter', 'ExtendKalmanFilter', 'IEKF'], "must use specific kalman filter"
         self.motion_management = globals()[KF_type](timestamp, config, track_id, det_infos)
 
+        # ct
+        self.ct_state_prediction = CTMotionPrediction()
+
         # decouple size and z-position (constant) from motion management, reduce computational overhead
         if self.cfg['geometry_model']['use'][self.class_label]:
             self.geometry_management = GeometryManagement(timestamp, det_infos, self.motion_management[timestamp], self.cfg['geometry_model'])
             
     def ct_state_predict(self, 
                          timestamp: int, 
-                         query_timestamp: int,
-                         state_timestamp: int,
-                         is_key_frame: bool
+                         is_key_frame: bool,
+                         query_timestamp_us: int,
                          ) -> None:
         """
         predict trajectory's state
@@ -44,7 +57,13 @@ class Trajectory:
         """
         self.timestamp = timestamp
         self.life_management.predict(timestamp, is_key_frame) # whether or not diverse high and low frequency, need to be considered
-        self.motion_management.predict(timestamp, is_key_frame)
+        #self.motion_management.predict(timestamp, is_key_frame)
+
+        # for ct
+        self.ct_state_prediction.predict(state=self.motion_management.state, 
+                                         state_timestamp_us=self.state_timestamp_us, 
+                                         query_timestamp_us=query_timestamp_us)
+
         if self.cfg['geometry_model']['use'][self.class_label]:
             self.geometry_management.predict(timestamp, self.motion_management[timestamp])
         self.score_management.predict(timestamp, is_key_frame, self.motion_management[timestamp])

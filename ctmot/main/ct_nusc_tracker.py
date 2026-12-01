@@ -142,9 +142,11 @@ class Tracker:
             if self.is_debug: assert tra_id not in self.dead_tras
 
             # predict each valid tracklet state
-            tra.state_predict(self.frame_id, self.is_key_frame)
+            #tra.state_predict(self.frame_id, self.is_key_frame)
             # for ct
-            tra.ct_state_predict(self.frame_id, self.is_key_frame)
+            tra.ct_state_predict(self.frame_id, 
+                                 is_key_frame=self.is_key_frame,
+                                 query_timestamp_us=self.det_infos["det_3d_timestamp_us"])
 
             pred_object = tra[self.frame_id]
             
@@ -222,6 +224,7 @@ class Tracker:
             dict_det = {
                 'nusc_box': data_info['mix_np_box_3d'][det_idx],
                 'np_array': data_info['mix_np_dets_3d'][det_idx],
+                'det_3d_timestamp_us': data_info['det_3d_timestamp_us'],
                 'has_velo': data_info['has_velo'],
                 'seq_id': data_info['seq_id'],
                 'matched_2d_info': data_info['mix_dict'][tuple(data_info['mix_np_dets_3d'][det_idx])],
@@ -246,6 +249,7 @@ class Tracker:
             dict_det = {
                 'nusc_box': data_info['single_np_box_3d'][det_idx],
                 'np_array': data_info['single_np_dets_3d'][det_idx],
+                'det_3d_timestamp_us': data_info['det_3d_timestamp_us'],
                 'has_velo': data_info['has_velo'],
                 'seq_id': data_info['seq_id'],
                 'matched_2d_info': {},
