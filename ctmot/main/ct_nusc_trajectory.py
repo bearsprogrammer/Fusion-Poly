@@ -60,9 +60,9 @@ class Trajectory:
         #self.motion_management.predict(timestamp, is_key_frame)
 
         # for ct
-        self.ct_state_prediction.predict(state=self.motion_management.state, 
-                                         state_timestamp_us=self.state_timestamp_us, 
-                                         query_timestamp_us=query_timestamp_us)
+        prediction = self.ct_state_prediction.predict(state=self.motion_management.state, 
+                                            state_timestamp_us=self.state_timestamp_us, 
+                                            query_timestamp_us=query_timestamp_us)
 
         if self.cfg['geometry_model']['use'][self.class_label]:
             self.geometry_management.predict(timestamp, self.motion_management[timestamp])

@@ -143,10 +143,23 @@ class Tracker:
 
             # predict each valid tracklet state
             #tra.state_predict(self.frame_id, self.is_key_frame)
-            # for ct
+
+            # TODO(CT-Association): query each camera's actual timestamp from
+            # a common pre-observation state without mutating it per camera.
+            # For now, use the latest camera timestamp as the mid-frame reference.
+            if self.is_key_frame:
+                query_timestamp_us = self.det_infos["det_3d_timestamp_us"]
+            else:
+                if self.det_infos["camera_timestamp_us"] is None:
+                    query_timestamp_us = self.det_infos["det_3d_timestamp_us"]
+                    continue
+                cam_time_arr = self.det_infos["camera_timestamp_us"]
+                query_timestamp_us = max(cam_time_arr.values())
+
+
             tra.ct_state_predict(self.frame_id, 
                                  is_key_frame=self.is_key_frame,
-                                 query_timestamp_us=self.det_infos["det_3d_timestamp_us"])
+                                 query_timestamp_us=query_timestamp_us)
 
             pred_object = tra[self.frame_id]
             

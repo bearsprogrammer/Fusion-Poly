@@ -1,23 +1,52 @@
-import math
+"""Fusion-Poly inference adapter for the shared PyTorch Neural ODE.
 
+For training, call dynamics + solver directly; predict() is inference-only.
+Only CTRV9 is supported. Covariance and FrameObject updates belong to caller.
+"""
 import numpy as np
+import torch
+from ctmot.models import NeuralCTRVDynamics
+from ctmot.solvers import RKF45
 
 
 class CTMotionPrediction:
-    def __init__(self):
-        self.dynamics = None
-        self.solver = None
+    def __init__(self, dynamics=None, solver=None):
+        self.dynamics = dynamics if dynamics is not None else NeuralCTRVDynamics()
+        self.solver = solver if solver is not None else RKF45()
 
-    def predict(self,
-                state,
-                state_timestamp_us: int,
-                query_timestamp_us: int,
-                )-> dict:
-
+    def predict(self, state, state_timestamp_us: int, query_timestamp_us: int) -> dict:
         for value in (state_timestamp_us, query_timestamp_us):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-                raise TypeError("Timestamp must be integer microseconds")
-
-        t0_us = int(state_timestamp_us)
-        tq_us = int(query_timestamp_us)
-
+                raise TypeError('Timestamp must be integer microseconds')
+        t0_us, tq_us = int(state_timestamp_us), int(query_timestamp_us)
+        if tq_us < t0_us:
+            raise ValueError('Query timestamp precedes state timestamp')
+        initial = np.array(state, dtype=np.float64, copy=True)
+        if initial.shape != (9, 1) or not np.isfinite(initial).all():
+            raise ValueError('Expected finite CTRV9 state (9, 1): x y z w l h speed yaw yaw_rate')
+        if np.any(initial[3:6] <= 0):
+            raise ValueError('Box dimensions must be positive')
+        dt = (tq_us - t0_us) * 1e-6
+        param = next(self.dynamics.parameters())
+        with torch.no_grad():
+            x = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype, device=param.device)
+            origin = x[:3].clone()
+            local = torch.cat((torch.zeros_like(origin), x[3:]))
+            predicted, stats = self.solver.integrate(self.dynamics, local, dt)
+            predicted = predicted.clone()
+            predicted[:3] += origin
+            if dt > 0:
+                predicted[7] = torch.remainder(predicted[7]+np.pi, 2*np.pi)-np.pi
+            if not torch.isfinite(predicted).all():
+                raise RuntimeError('Prediction is non-finite')
+            zero_residual = (torch.count_nonzero(self.dynamics.output.weight).item() == 0
+                             and torch.count_nonzero(self.dynamics.output.bias).item() == 0)
+            result = predicted.cpu().numpy().copy()
+        return {
+            'state': np.matrix(result.reshape(9, 1), copy=True),
+            'state_layout': 'CTRV9', 'source_timestamp_us': t0_us,
+            'state_timestamp_us': tq_us, 'query_timestamp_us': tq_us,
+            'delta_t_s': dt,
+            'dynamics_mode': 'zero_residual' if zero_residual else 'neural_residual',
+            'solver': stats,
+        }
