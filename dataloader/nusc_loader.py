@@ -16,7 +16,7 @@ from geometry.nusc_location_coordinator import NuscLocationCoordinator
 
 
 class NuScenesloader:
-    def __init__(self, detection_3d_path, detection_2d_path, first_token_path, root_path, config):
+    def __init__(self, detection_3d_path, detection_2d_path, first_token_path, root_path, config, preloaded=None):
         """
         :param detection_3d_path: path of order 3d detection file
         :param detection_2d_path: path of 2d detection file
@@ -25,11 +25,13 @@ class NuScenesloader:
         :param config: dict, hyperparameter setting
         """
         # detector -> {sample_token:[{det1_info}, {det2_info}], ...}， check the detailed "det_info" at nuscenes.org
-        self.detector_3d = load_file(detection_3d_path)["results"]
-        self.detector_2d = load_file(detection_2d_path)
-        self.nusc = self.load_dataset(root_path, config['basic']['split'])
+        # Single-scene debugger can reuse cached observations and SDK metadata.
+        # The default file-based pipeline remains unchanged.
+        self.detector_3d = load_file(detection_3d_path)["results"] if preloaded is None else preloaded['detector_3d']
+        self.detector_2d = load_file(detection_2d_path) if preloaded is None else preloaded['detector_2d']
+        self.nusc = self.load_dataset(root_path, config['basic']['split']) if preloaded is None else preloaded['nusc']
         self.all_sample_token = list(self.detector_2d.keys())
-        self.seq_first_token = load_file(first_token_path)
+        self.seq_first_token = load_file(first_token_path) if preloaded is None else preloaded['first_tokens']
         self.config, self.data_info = config, {}
         self.fake_SF_thre = config['fusion']['fake_SF_thre']
         self.use_coordinator = config['fusion']['use_coordinator']
