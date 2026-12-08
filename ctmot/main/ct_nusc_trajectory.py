@@ -7,6 +7,7 @@ In general, Poly-MOT combines count-based and confidence-based strategy to manag
 Specifically, we use the count-based strategy to initialize and unregister trajectories, while using the 
 score-based strategy to penalize mismatched trajectories
 """
+import random
 from numbers import Integral
 from tracking.nusc_life_manage import LifeManagement
 from tracking.nusc_score_manage import ScoreManagement
@@ -30,6 +31,12 @@ class Trajectory:
         self.state_timestamp_us = int(state_time)
 
         self.cfg, self.tracking_id, self.class_label = config, track_id, det_infos['np_array'][-1]
+        if int(self.class_label) != 2 or self.cfg['motion_model']['model'][self.class_label] != 'CTRV' or self.cfg['geometry_model']['use'][self.class_label]:
+            raise ValueError('CT trajectory currently supports Car / CTRV9 without geometry filter only')
+        # Visualization-only RGB scalar, stable for this ID's lifetime.
+        # Local RNG avoids changing the tracker/model's global random state.
+        color_rng = random.Random('{}:{}'.format(det_infos['seq_id'], track_id))
+        self.color_scalar = tuple(color_rng.uniform(.25, 1.) for _ in range(3))
         # manage tracklet's attribute
         self.life_management = LifeManagement(timestamp, config, self.class_label)
         # manage tracklet's score, predict/update/punish trackelet
@@ -55,14 +62,26 @@ class Trajectory:
         predict trajectory's state
         :param timestamp: current frame id
         """
-        self.timestamp = timestamp
-        self.life_management.predict(timestamp, is_key_frame) # whether or not diverse high and low frequency, need to be considered
-        #self.motion_management.predict(timestamp, is_key_frame)
-
-        # for ct
-        prediction = self.ct_state_prediction.predict(state=self.motion_management.state, 
-                                         state_timestamp_us=self.state_timestamp_us, 
-                                         query_timestamp_us=query_timestamp_us)
+        if timestamp in self.motion_management.frame_objects:
+            raise ValueError('Frame already predicted: {}'.format(timestamp))
+        motion = self.motion_management
+        prediction = self.ct_state_prediction.predict(
+            state=motion.state, state_timestamp_us=self.state_timestamp_us,
+            query_timestamp_us=query_timestamp_us, with_jacobian=True)
+        self.timestamp = motion.timestamp = timestamp
+        self.life_management.predict(timestamp, is_key_frame)
+        motion.F = prediction['transition_jacobian']
+        if is_key_frame:
+            motion.P = motion.F * motion.P * motion.F.T + motion.Q
+        # Match the original mid-frame covariance policy (no P/Q propagation).
+        motion.state = prediction['state'].copy()
+        motion.addFrameObject(timestamp, {
+            'inner_state': motion.state.copy(),
+            'exter_state': motion.getOutputInfo(motion.state),
+            'cov_mat': motion.P[:2, :2].copy(),
+        }, 'predict')
+        self.state_timestamp_us = prediction['state_timestamp_us']
+        self.last_ct_prediction = prediction
 
         if self.cfg['geometry_model']['use'][self.class_label]:
             self.geometry_management.predict(timestamp, self.motion_management[timestamp])
@@ -91,8 +110,18 @@ class Trajectory:
                 'has_velo': bool, whether the detetor has velocity info
             }
         """
+        # Prediction already advanced to this observation's reference time.
+        if timestamp != self.timestamp:
+            raise ValueError('Correction requires prediction at the same frame')
+        if det is not None and det.get('nusc_box') is not None:
+            observation_time = det['det_3d_timestamp_us']
+            if isinstance(observation_time, bool) or not isinstance(observation_time, Integral) or int(observation_time) != self.state_timestamp_us:
+                raise ValueError('3D correction timestamp differs from predicted state timestamp')
         self.timestamp = timestamp
         self.motion_management.update(timestamp, det)
+        # Keep state time at query for unmatched and async 2D updates too.
+        if det is not None and det.get('nusc_box') is not None:
+            self.state_timestamp_us = int(det['det_3d_timestamp_us'])
         if self.cfg['geometry_model']['use'][self.class_label]:
             self.geometry_management.update(timestamp, self.motion_management[timestamp], det)
         self.score_management.update(timestamp, self.motion_management[timestamp], det)

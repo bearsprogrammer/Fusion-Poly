@@ -1,4 +1,4 @@
-"""Single-scene Fusion-Poly High debugger with an optional Open3D GUI.
+"""Single-scene Car-only CT prediction debugger with an optional Open3D GUI.
 
 Preloads every input step used by High: keyframe/mid camera images, detections,
 keyframe LiDAR and sensor metadata. Unused raw camera frames/LiDAR sweeps are
@@ -163,10 +163,12 @@ def load_scene(scene_name, split, dataroot, detection_3d_path, detection_2d_path
 
 
 class TrackingSession:
-    """Original High loader + Tracker, advanced once per step, with snapshots."""
+    """Car-only CT tracker with original High preprocessing and snapshots."""
     def __init__(self, scene, config_path):
         from dataloader.nusc_loader import NuScenesloader
-        from tracking.nusc_tracker import Tracker
+        from ctmot.main.ct_nusc_tracker import Tracker
+        from data.script.NUSC_CONSTANT import CLASS_STR_TO_SEG_CLASS
+        car_label = next(key for key, name in CLASS_STR_TO_SEG_CLASS.items() if name == 'car')
         with open(config_path) as stream:
             config = yaml.safe_load(stream)
         if config['basic']['freq'] != 'high':
@@ -176,10 +178,11 @@ class TrackingSession:
         for step in scene.steps:
             token = step['sample_token']
             if step['is_key_frame']:
-                det3[token] = step['detections_3d']
-                det2[token] = step['detections_2d']
+                det3[token] = [det for det in step['detections_3d'] if det['detection_name'] == 'car']
+                det2[token] = {cam: [row for row in boxes if row[-1] == car_label]
+                              for cam, boxes in step['detections_2d'].items()}
             else:
-                det2[token] = {cam: {'np_boxes': boxes,
+                det2[token] = {cam: {'np_boxes': [row for row in boxes if row[-1] == car_label],
                               'sample_data_token': step['cameras'][cam]['sample_data_token']}
                               for cam, boxes in step['detections_2d'].items()}
         self.loader = NuScenesloader(None, None, None, None, config, preloaded={
@@ -193,6 +196,9 @@ class TrackingSession:
         while self.completed < step['frame_id']:
             current = self.scene.steps[self.completed]
             frame_data = self.loader[self.completed]
+            frame_data.update({key: current[key] for key in (
+                'det_3d_timestamp_us', 'lidar_timestamp_us', 'camera_timestamp_us',
+                'query_timestamp_us')})
             self.tracker.tracking(frame_data)
             tracks = []
             for track_id, trajectory in self.tracker.valid_tras.items():
@@ -200,7 +206,9 @@ class TrackingSession:
                 box = state.update_box if state.update_box is not None else state.predict_box
                 if box is not None:
                     tracks.append({'id': track_id, 'box': copy.deepcopy(box),
+                                   'color_scalar': trajectory.color_scalar,
                                    'state': copy.deepcopy(state.update_state if state.update_state is not None else state.predict_state),
+                                   'state_timestamp_us': trajectory.state_timestamp_us,
                                    'lifecycle': trajectory.life_management.state})
             current['tracks'] = tracks
             self.completed += 1
@@ -210,7 +218,7 @@ class TrackingSession:
 def process_step(step):
     """Breakpoint here: all current observations are already in memory.
 
-    TrackingSession passes only the current step to the original tracker.
+    TrackingSession passes only the current step to the CT tracker.
     delta_t_s is the INPUT reference interval, not a track's prediction dt.
     """
     kind = 'KEY' if step['is_key_frame'] else 'MID'

@@ -14,7 +14,8 @@ class CTMotionPrediction:
         self.dynamics = dynamics if dynamics is not None else NeuralCTRVDynamics()
         self.solver = solver if solver is not None else RKF45()
 
-    def predict(self, state, state_timestamp_us: int, query_timestamp_us: int) -> dict:
+    def predict(self, state, state_timestamp_us: int, query_timestamp_us: int,
+                with_jacobian=False) -> dict:
         for value in (state_timestamp_us, query_timestamp_us):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
                 raise TypeError('Timestamp must be integer microseconds')
@@ -42,7 +43,7 @@ class CTMotionPrediction:
             zero_residual = (torch.count_nonzero(self.dynamics.output.weight).item() == 0
                              and torch.count_nonzero(self.dynamics.output.bias).item() == 0)
             result = predicted.cpu().numpy().copy()
-        return {
+        result_info = {
             'state': np.matrix(result.reshape(9, 1), copy=True),
             'state_layout': 'CTRV9', 'source_timestamp_us': t0_us,
             'state_timestamp_us': tq_us, 'query_timestamp_us': tq_us,
@@ -50,3 +51,20 @@ class CTMotionPrediction:
             'dynamics_mode': 'zero_residual' if zero_residual else 'neural_residual',
             'solver': stats,
         }
+        if with_jacobian:
+            # EKF covariance must follow the same flow as the state mean.
+            # Keep the local origin differentiable; translations have identity
+            # derivatives. Yaw wrapping is a representation change only.
+            with torch.enable_grad():
+                initial_tensor = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype,
+                                                 device=param.device)
+                def flow(value):
+                    local = torch.cat((torch.zeros_like(value[:3]), value[3:]))
+                    integrated, _ = self.solver.integrate(self.dynamics, local, dt)
+                    return torch.cat((integrated[:3]+value[:3], integrated[3:]))
+                jacobian = torch.autograd.functional.jacobian(flow, initial_tensor,
+                                                              vectorize=True)
+            if not torch.isfinite(jacobian).all():
+                raise RuntimeError('Prediction Jacobian is non-finite')
+            result_info['transition_jacobian'] = np.matrix(jacobian.detach().cpu().numpy(), copy=True)
+        return result_info

@@ -154,6 +154,11 @@ class NuScenesloader:
         matched_dict, Inv_unique_list, unmatched_2d_info = {}, [], {_: [] for _ in USED_ALLCAM}
         camera_meta_infos = get_nusc_cam_meta_infos(self.nusc, sample_token=curr_token)
         trans_infos = concatenate_cam_infos(camera_meta_infos)
+
+        np_dets_insec = np.zeros(0)  # Empty class-filtered keyframe has no fused 3D detections.
+        if det_3d_num == 0:
+            unmatched_2d_info = {cam: np.asarray(self.detector_2d[curr_token][cam])
+                                 for cam in USED_ALLCAM}
         
         if det_3d_num != 0:
             panoramic_view_2D_cam_box = self.detector_2d[curr_token]

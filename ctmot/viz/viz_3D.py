@@ -46,6 +46,26 @@ def observation_world_to_view(step):
     return np.linalg.inv(rigid_transform(sensor['ego_pose']))
 
 
+def scene_ego_poses(steps):
+    """One recorded global ego pose per input step, never interpolated.
+
+    Mid poses are camera capture ego poses at the exact query timestamp;
+    camera sensor extrinsics are not part of an ego pose. Missing poses are
+    skipped rather than replaced by another step's pose.
+    """
+    poses = []
+    for step in steps:
+        if step['is_key_frame']:
+            sensor = step.get('lidar')
+        else:
+            sensor = next((camera for camera in step.get('cameras', {}).values()
+                           if camera.get('timestamp_us') == step['query_timestamp_us']
+                           and camera.get('ego_pose') is not None), None)
+        if sensor is not None and sensor.get('ego_pose') is not None:
+            poses.append(rigid_transform(sensor['ego_pose']))
+    return poses
+
+
 def observation_geometry(step, world_to_view, score_threshold=0.0):
     """Pure geometry conversion; never modifies cached inputs."""
     points = np.empty((0,3))
@@ -63,6 +83,23 @@ def observation_geometry(step, world_to_view, score_threshold=0.0):
         offset = (len(corners)-1)*8
         lines.extend([(a+offset,b+offset) for a,b in EDGES])
     return points, np.concatenate(corners) if corners else np.empty((0,3)), np.asarray(lines,dtype=np.int32).reshape(-1,2)
+
+
+def track_trajectories(steps):
+    """Global bbox centers from snapshots through the displayed step only.
+
+    A dead track's trail ends at its last live snapshot; ID changes start a
+    separate trail. Never add centers by extrapolating or visiting GUI frames.
+    """
+    trails = {}
+    for step in steps:
+        for track in step.get('tracks', []):
+            trail = trails.setdefault(track['id'], {
+                'id': track['id'], 'color_scalar': track.get('color_scalar', (.31, 1., .31)),
+                'centers': [],
+            })
+            trail['centers'].append(np.asarray(track['box'].center, dtype=float).copy())
+    return list(trails.values())
 
 
 def render_camera_observations(step, camera, score_threshold=0.0,
@@ -110,15 +147,16 @@ def render_camera_observations(step, camera, score_threshold=0.0,
                                       width, height, heading=False):
             cv2.line(image, a, b, (255, 255, 255), 2, cv2.LINE_AA)
     for track in step.get('tracks', []) if show_tracks else []:
+        color = tuple(int(round(c*255)) for c in track.get('color_scalar', (.31, 1., .31)))
         segments = project_box_edges(track['box'], sensor['ego_pose'],
                                      sensor['calibrated_sensor'], width, height,
                                      heading=False)
         for a, b in segments:
-            cv2.line(image, a, b, (80, 255, 80), 3, cv2.LINE_AA)
+            cv2.line(image, a, b, color, 3, cv2.LINE_AA)
         if segments:
             anchor = min((p for segment in segments for p in segment), key=lambda p: p[1])
             cv2.putText(image, str(track['id']), (anchor[0], max(18, anchor[1]-5)),
-                        cv2.FONT_HERSHEY_SIMPLEX, .7, (80, 255, 80), 2, cv2.LINE_AA)
+                        cv2.FONT_HERSHEY_SIMPLEX, .7, color, 2, cv2.LINE_AA)
     return image, count
 
 
@@ -128,11 +166,13 @@ class ObservationViewer:
         from open3d.visualization import gui, rendering
         self.o3d, self.gui, self.rendering = o3d, gui, rendering
         self.scene_data, self.on_step, self.threshold = scene, on_step, score_threshold
+        # Full-scene poses are visualization-only; never sent to the tracker.
+        self.ego_poses_global = scene_ego_poses(scene.steps)
         self.index = 0
         self.track_labels = []
         self.track_anchors = []
         self.show_points = self.show_detections = True
-        self.show_tracks = self.show_gt = True
+        self.show_tracks = self.show_gt = self.show_ego = True
         self.app = gui.Application.instance
         self.window = self.app.create_window('CTMOT | '+scene.name+' | observations',1600,1000)
         self.widget = gui.SceneWidget()
@@ -145,7 +185,7 @@ class ObservationViewer:
                               ('Next',lambda:self.set_position(self.index+1)),('Reset view',self.reset_view)]:
             button=gui.Button(name);button.set_on_clicked(callback);self.controls.add_child(button)
         for name,attr in [('LiDAR points','show_points'),('3D detections','show_detections'),
-                          ('Tracklets','show_tracks'),('Ground truth','show_gt')]:
+                          ('Tracklets','show_tracks'),('Ground truth','show_gt'),('Ego poses','show_ego')]:
             box=gui.Checkbox(name);box.checked=True
             box.set_on_checked(lambda value,attribute=attr:self.set_layer(attribute,value))
             self.controls.add_child(box)
@@ -271,7 +311,8 @@ class ObservationViewer:
             corners_view = transform_points(track['box'].corners().T, self.world_to_view)
             lineset = self.o3d.geometry.LineSet(self.o3d.utility.Vector3dVector(corners_view),
                                                self.o3d.utility.Vector2iVector(EDGES))
-            lineset.paint_uniform_color([.31, 1., .31])
+            color = track.get('color_scalar', (.31, 1., .31))
+            lineset.paint_uniform_color(color)
             material = self.rendering.MaterialRecord();material.shader='unlitLine';material.line_width=3.
             self.widget.scene.add_geometry('track_{}'.format(track['id']), lineset, material)
             # Attach to the very same box vertex, without a world-Z offset.
@@ -280,8 +321,20 @@ class ObservationViewer:
             anchor = corners_view[0].copy()
             self.track_anchors.append((anchor, str(track['id'])))
             label = self.widget.add_3d_label(anchor, '')
-            label.color = self.gui.Color(.31, 1., .31)
+            label.color = self.gui.Color(*color)
             self.track_labels.append(label)
+        if self.show_tracks:
+            # Spheres share the same current-ego transform as boxes and LiDAR.
+            for trail in track_trajectories(self.scene_data.steps[:self.index+1]):
+                centers = transform_points(trail['centers'], self.world_to_view)
+                spheres = self.o3d.geometry.TriangleMesh()
+                for center in centers:
+                    sphere = self.o3d.geometry.TriangleMesh.create_sphere(radius=.15, resolution=4)
+                    sphere.translate(center)
+                    spheres += sphere
+                spheres.paint_uniform_color(trail['color_scalar'])
+                material = self.rendering.MaterialRecord();material.shader='defaultUnlit'
+                self.widget.scene.add_geometry('trajectory_{}'.format(trail['id']), spheres, material)
         if self.show_points and len(points):
             cloud=self.o3d.geometry.PointCloud(self.o3d.utility.Vector3dVector(points))
             cloud.paint_uniform_color([.65,.72,.78])
@@ -292,14 +345,25 @@ class ObservationViewer:
             boxes.paint_uniform_color([1.,.15,.8])
             mat=self.rendering.MaterialRecord();mat.shader='unlitLine';mat.line_width=2.
             self.widget.scene.add_geometry('detections',boxes,mat)
-        axes=self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=3.)
-        mat=self.rendering.MaterialRecord();mat.shader='defaultUnlit'
-        self.widget.scene.add_geometry('ego_axes',axes,mat)
+        if self.show_ego:
+            axes=self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=3.)
+            mat=self.rendering.MaterialRecord();mat.shader='defaultUnlit'
+            self.widget.scene.add_geometry('ego_axes',axes,mat)
+            # Each small RGB triad represents one recorded step. Re-express all
+            # poses in current ego coordinates so clouds/boxes remain aligned.
+            trail = self.o3d.geometry.TriangleMesh()
+            for pose in self.ego_poses_global:
+                triad = self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=.6)
+                triad.transform(self.world_to_view @ pose)
+                trail += triad
+            if self.ego_poses_global:
+                self.widget.scene.add_geometry('scene_ego_poses',trail,mat)
         kind='KEY' if step['is_key_frame'] else 'MID (no 3D/LiDAR observation)'
         self.info.text=('{} | step {}/{} | {} | keyframe index {} | reference {} us\n'
-                        'Current ego: X forward / Y left / Z up (m) | detections {}/{} | score >= {:.2f} | LiDAR {} points').format(
+                        'Current ego: X forward / Y left / Z up (m) | detections {}/{} | score >= {:.2f} | LiDAR {} points | scene ego poses {}/{}').format(
             self.scene_data.name,self.index+1,len(self.scene_data.steps),kind,step['keyframe_index'],
-            step['query_timestamp_us'],len(corners)//8,len(step['detections_3d']),self.threshold,len(points))
+            step['query_timestamp_us'],len(corners)//8,len(step['detections_3d']),self.threshold,len(points),
+            len(self.ego_poses_global),len(self.scene_data.steps))
         self.widget.force_redraw()
         self.window.post_redraw()
 

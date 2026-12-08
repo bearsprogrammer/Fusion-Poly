@@ -150,10 +150,9 @@ class Tracker:
             if self.is_key_frame:
                 query_timestamp_us = self.det_infos["det_3d_timestamp_us"]
             else:
-                if self.det_infos["camera_timestamp_us"] is None:
-                    query_timestamp_us = self.det_infos["det_3d_timestamp_us"]
-                    continue
                 cam_time_arr = self.det_infos["camera_timestamp_us"]
+                if not cam_time_arr:
+                    raise ValueError('CT mid prediction requires actual camera timestamps')
                 query_timestamp_us = max(cam_time_arr.values())
 
 
