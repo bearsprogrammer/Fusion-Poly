@@ -12,6 +12,7 @@ import numpy as np
 from pre_processing import blend_nms
 #from tracking.nusc_trajectory import Trajectory
 from ctmot.main.ct_nusc_trajectory import Trajectory
+from ctmot.main.ct_motion import CTMotionPrediction
 from data.script.NUSC_CONSTANT import *
 from utils.matching import Hungarian
 from geometry.nusc_distance import iou_bev, iou_3d, giou_bev, giou_3d, d_eucl, giou_3d_s, fast_giou_3d, fast_giou_3d_unique, fast_giou_bev
@@ -22,8 +23,15 @@ from utils.script import mask_tras_dets, Count_List
 
 
 class Tracker:
-    def __init__(self, config, nusc):
+    def __init__(self, config, nusc, ct_state_prediction=None):
         self.cfg = config
+        # One inference model per tracker (Car only); tracks own their states.
+        # reset() clears trajectories but deliberately retains this model.
+        self.ct_state_prediction = (CTMotionPrediction() if ct_state_prediction is None
+                                    else ct_state_prediction)
+        if not isinstance(self.ct_state_prediction, CTMotionPrediction):
+            raise TypeError('ct_state_prediction must be a CTMotionPrediction')
+        self.ct_state_prediction.dynamics.eval()
         # Hyper parameters
         self.is_debug = self.cfg['debug']['is_debug']
         self.cls_num = self.cfg['basic']['CLASS_NUM']
@@ -253,7 +261,8 @@ class Tracker:
                 tra = Trajectory(timestamp=self.frame_id,
                                  config=self.cfg,
                                  track_id=self.id_seed,
-                                 det_infos=dict_det)
+                                 det_infos=dict_det,
+                                 ct_state_prediction=self.ct_state_prediction)
                 new_tras[self.id_seed] = tra
                 self.id_seed += 1
 
@@ -277,7 +286,8 @@ class Tracker:
                 tra = Trajectory(timestamp=self.frame_id,
                                  config=self.cfg,
                                  track_id=self.id_seed,
-                                 det_infos=dict_det)
+                                 det_infos=dict_det,
+                                 ct_state_prediction=self.ct_state_prediction)
                 new_tras[self.id_seed] = tra
                 self.id_seed += 1
         

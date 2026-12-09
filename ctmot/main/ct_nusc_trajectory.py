@@ -18,7 +18,8 @@ from ctmot.main.ct_motion import CTMotionPrediction
 
 
 class Trajectory:
-    def __init__(self, timestamp: int, config: dict, track_id: int, det_infos: dict):
+    def __init__(self, timestamp: int, config: dict, track_id: int, det_infos: dict,
+                 ct_state_prediction: CTMotionPrediction):
         # init basic infos
         self.timestamp = timestamp
 
@@ -46,8 +47,10 @@ class Trajectory:
         assert KF_type in ['LinearKalmanFilter', 'ExtendKalmanFilter', 'IEKF'], "must use specific kalman filter"
         self.motion_management = globals()[KF_type](timestamp, config, track_id, det_infos)
 
-        # ct
-        self.ct_state_prediction = CTMotionPrediction()
+        # Shared weights/solver; all motion state and timestamps remain local.
+        if not isinstance(ct_state_prediction, CTMotionPrediction):
+            raise TypeError('ct_state_prediction must be a CTMotionPrediction')
+        self.ct_state_prediction = ct_state_prediction
 
         # decouple size and z-position (constant) from motion management, reduce computational overhead
         if self.cfg['geometry_model']['use'][self.class_label]:
@@ -74,6 +77,12 @@ class Trajectory:
         if is_key_frame:
             motion.P = motion.F * motion.P * motion.F.T + motion.Q
         # Match the original mid-frame covariance policy (no P/Q propagation).
+        # TODO(CT-Covariance, after trained Neural ODE integration):
+        # Accumulate mid-interval flow Jacobians and propagate covariance
+        # over actual timestamps; compose in time order (F_total = F_n ... F_1).
+        # Account for process noise consistently without double-counting
+        # intervals/noise at the next keyframe; validate before replacing
+        # the current keyframe-only policy. Requested 2026-12-09.
         motion.state = prediction['state'].copy()
         motion.addFrameObject(timestamp, {
             'inner_state': motion.state.copy(),

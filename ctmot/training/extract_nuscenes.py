@@ -1,0 +1,177 @@
+"""Extract causal Car GT pretraining pairs; no sensors/detections/tracker needed."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import math
+from pathlib import Path
+import shlex
+import sys
+import time
+
+import numpy as np
+from pyquaternion import Quaternion
+from nuscenes.eval.common.utils import quaternion_yaw
+from nuscenes.utils.splits import create_splits_scenes
+
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ctmot.training.train import MotionPairs, STATE_LAYOUT
+
+
+SOURCE = ('GT causal pretraining, NOT tracker posterior; global current annotation xyz/wlh/yaw; '
+          'speed=norm(backward XY difference); yaw_rate=wrapped backward yaw difference; '
+          'exactly 2 consecutive keyframes through each state timestamp; '
+          'target=next keyframe GT with backward-difference speed/yaw_rate; '
+          'future target only enters supervised loss; no mid interpolation')
+
+
+def causal_state(previous: dict, current: dict, previous_us: int, current_us: int) -> np.ndarray:
+    """Read ONLY previous/current annotation. Yaw is global projected body-X heading.
+
+    Backward differences estimate interval-average velocity, not exact endpoint
+    derivatives. Positive XY speed matches the baseline's initialization convention;
+    reversing/lateral motion is not fully represented by this CTRV9 convention.
+    """
+    if current_us <= previous_us or previous['instance_token'] != current['instance_token']:
+        raise ValueError('Expected increasing timestamps for the same instance')
+    dt = (int(current_us) - int(previous_us)) * 1e-6
+    yaw0 = quaternion_yaw(Quaternion(previous['rotation']))
+    yaw1 = quaternion_yaw(Quaternion(current['rotation']))
+    velocity = (np.asarray(current['translation']) - np.asarray(previous['translation'])) / dt
+    yaw_rate = math.atan2(math.sin(yaw1 - yaw0), math.cos(yaw1 - yaw0)) / dt
+    state = np.r_[current['translation'], current['size'], np.linalg.norm(velocity[:2]), yaw1, yaw_rate]
+    if state.shape != (9,) or not np.isfinite(state).all() or np.any(state[3:6] <= 0):
+        raise ValueError('Invalid annotation geometry/state')
+    return state
+
+
+def extract_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float):
+    scenes, samples, anns = tables['scene'], tables['sample'], tables['sample_annotation']
+    instances, categories = tables['instance'], tables['category']
+    scene_set = set(scene_names)
+    rows, counts = [], Counter()
+    for current in anns.values():
+        sample = samples[current['sample_token']]
+        scene = scenes[sample['scene_token']]['name']
+        if scene not in scene_set:
+            continue
+        instance = instances[current['instance_token']]
+        if categories[instance['category_token']]['name'] != 'vehicle.car':
+            continue
+        counts['car_anchors_considered'] += 1
+        if not current['prev'] or not current['next']:
+            counts['missing_previous_or_next_annotation'] += 1
+            continue
+        previous, future = anns[current['prev']], anns[current['next']]
+        ps, fs = samples[previous['sample_token']], samples[future['sample_token']]
+        if not (previous['instance_token'] == current['instance_token'] == future['instance_token']
+                and previous['next'] == current['token'] == future['prev']
+                and ps['scene_token'] == sample['scene_token'] == fs['scene_token']):
+            raise ValueError('Broken annotation instance/scene chain: ' + current['token'])
+        if ps['next'] != sample['token'] or sample['next'] != fs['token']:
+            counts['nonconsecutive_keyframes'] += 1
+            continue
+        tp, t0, tq = (int(s['timestamp']) for s in (ps, sample, fs))
+        if not (0 < t0-tp <= max_gap_s*1e6 and 0 < tq-t0 <= max_gap_s*1e6):
+            counts['invalid_or_long_time_gap'] += 1
+            continue
+        try:
+            initial = causal_state(previous, current, tp, t0)
+            target = causal_state(current, future, t0, tq)
+        except ValueError:
+            counts['invalid_geometry'] += 1
+            continue
+        rows.append((initial, target, tp, t0, tq, scene, current['instance_token'],
+                     previous['token'], current['token'], future['token']))
+    if not rows:
+        raise ValueError('No usable Car pairs for ' + split)
+    # Stable ordering independent of source JSON row order.
+    rows.sort(key=lambda r: (r[5], r[6], r[3]))
+    pairs = MotionPairs(np.stack([r[0] for r in rows]), np.stack([r[1] for r in rows]),
+                        np.array([r[3] for r in rows], dtype=np.int64),
+                        np.array([r[4] for r in rows], dtype=np.int64),
+                        np.array([r[5] for r in rows]), split, SOURCE)
+    pairs.validate()
+    audit = {'history_timestamp_us': np.array([[r[2], r[3]] for r in rows], dtype=np.int64),
+             'instance_tokens': np.array([r[6] for r in rows]),
+             'previous_annotation_tokens': np.array([r[7] for r in rows]),
+             'initial_annotation_tokens': np.array([r[8] for r in rows]),
+             'target_annotation_tokens': np.array([r[9] for r in rows])}
+    dt = (pairs.query_timestamps_us - pairs.timestamps_us) * 1e-6
+    summary = dict(counts)
+    summary.update(pairs=len(rows), scenes_requested=scene_names,
+                   scenes_with_pairs=sorted(set(pairs.scene_names)),
+                   instances=len(set(audit['instance_tokens'])),
+                   delta_t_s_min=float(dt.min()), delta_t_s_max=float(dt.max()),
+                   delta_t_s_mean=float(dt.mean()),
+                   initial_speed_m_s_percentiles=np.percentile(pairs.initial[:, 6], [0, 50, 95, 100]).tolist())
+    return pairs, audit, summary
+
+
+def write_pairs(path: Path, pairs: MotionPairs, audit: dict) -> None:
+    np.savez_compressed(path, initial_state=pairs.initial, target_state=pairs.target,
+                        state_timestamp_us=pairs.timestamps_us, query_timestamp_us=pairs.query_timestamps_us,
+                        scene_names=pairs.scene_names, split=pairs.split, coordinate_frame='global',
+                        state_layout=np.array(STATE_LAYOUT), object_class='car', state_source=SOURCE,
+                        dataset='nuscenes', version='v1.0-trainval',
+                        source_kind='gt_causal_pretraining', **audit)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataroot', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--train-scenes', nargs='+', help='Default: all 700 official train scenes')
+    parser.add_argument('--val-scenes', nargs='+', help='Default: all 150 official val scenes')
+    parser.add_argument('--max-gap-s', type=float, default=1.0, help='Upper bound on each adjacent interval')
+    args = parser.parse_args()
+    if not math.isfinite(args.max_gap_s) or args.max_gap_s <= 0:
+        parser.error('--max-gap-s must be finite and positive')
+    if args.output_dir.exists() and (not args.output_dir.is_dir() or any(args.output_dir.iterdir())):
+        parser.error('Output directory must be new or empty')
+    splits = create_splits_scenes()
+    selected = {}
+    for split in ('train', 'val'):
+        names = getattr(args, split + '_scenes') or splits[split]
+        if len(set(names)) != len(names) or not set(names).issubset(splits[split]):
+            parser.error('Invalid/duplicate official ' + split + ' scenes')
+        selected[split] = sorted(names)
+    started = time.perf_counter()
+    tables, hashes = {}, {}
+    for name in ('scene', 'sample', 'instance', 'category', 'sample_annotation'):
+        path = args.dataroot / 'v1.0-trainval' / (name + '.json')
+        print('Reading ' + str(path), flush=True)
+        raw = path.read_bytes()
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+        records = json.loads(raw)
+        tables[name] = {r['token']: r for r in records}
+        if len(tables[name]) != len(records):
+            raise ValueError('Duplicate tokens in ' + name)
+        del raw, records
+    available = {s['name'] for s in tables['scene'].values()}
+    if not (set(selected['train']) | set(selected['val'])).issubset(available):
+        raise ValueError('Requested scene metadata missing')
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    report = {'dataset': 'nuscenes', 'version': 'v1.0-trainval', 'source_kind': 'gt_causal_pretraining',
+              'dataroot': str(args.dataroot.resolve()), 'state_source': SOURCE,
+              'coordinate_frame': 'global', 'state_layout': STATE_LAYOUT,
+              'max_gap_s': args.max_gap_s, 'history_keyframes': 2, 'prediction_keyframes': 1,
+              'source_sha256': hashes, 'command': shlex.join([sys.executable] + sys.argv), 'splits': {}}
+    for split in ('train', 'val'):
+        pairs, audit, summary = extract_pairs(tables, selected[split], split, args.max_gap_s)
+        path = args.output_dir / (split + '_pairs.npz')
+        write_pairs(path, pairs, audit)
+        summary['output_bytes'] = path.stat().st_size
+        summary['output_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        report['splits'][split] = summary
+        print('{}: {} pairs, {} scenes, {:.1f} MiB'.format(
+            split, summary['pairs'], len(summary['scenes_with_pairs']), path.stat().st_size/2**20), flush=True)
+        del pairs, audit
+    report['elapsed_seconds'] = time.perf_counter() - started
+    (args.output_dir / 'extraction.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    print('Saved ' + str(args.output_dir), flush=True)
+
+
+if __name__ == '__main__':
+    main()
