@@ -124,9 +124,10 @@ seed 기반으로 추출하며 config에 원본 row index와 원본/사용 개�
 ## 출력과 한계
 
 - `config.json`: 실행 명령, hyperparameter, 환경 버전, scene 목록, 입력 SHA256.
-- `metrics.json`: 초기 validation과 매 epoch train/validation loss 및 단위별 RMSE.
-- `best.pt`: validation loss가 가장 낮은 model state dict, epoch, config.
-  초기 zero-residual보다 개선되지 않으면 epoch 0이 best로 남는다.
+- `metrics.json`: 초기 validation, epoch별 진단, best epoch, 종료·최종 분석 상태.
+- `best_loss.pt`, `best_xy.pt`, `best_moving_xy.pt`: 각 validation 지표의 독립 최저값.
+- `best.pt`: 기존 CLI 호환을 위해 `best_loss.pt`와 같은 모델을 저장한다.
+  초기 zero-residual도 epoch 0 후보다. 개선되지 않으면 epoch 0이 best로 남는다.
 - `last.pt`: 마지막 완료 epoch의 model state dict. Optimizer 재개 기능은 이번 범위에 없다.
 
 저장된 파라미터는 자동으로 추적기에 연결되지 않는다. 현재 모델은 history를 보지
@@ -141,3 +142,83 @@ posterior 학습, history 조건화, 추론 연결 및 AMOTA/IDS 검증은 후�
 공유 dynamics에 조건으로 주는 것이다. 파라미터는 공유하되 history/context는
 track별로 유지한다. History를 써도 미래 의도 자체가 관측되지 않으면 불확실성은
 남는다. 이 구조 변경은 이번 데이터 연결 작업에 포함하지 않았다.
+
+## Neural ODE V1 전체 학습
+
+저장소 루트에서 다음 명령을 실행한다. 전체 학습 자체는 사용자가 실행한다.
+
+```bash
+conda activate ctmot
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+python -u -m ctmot.training.train \
+  --full-training \
+  --train-data Fusion_Poly_EXP/training/nuscenes_gt_pairs_20261209/train_pairs.npz \
+  --val-data Fusion_Poly_EXP/training/nuscenes_gt_pairs_20261209/val_pairs.npz \
+  --device cuda --epochs 80 --patience 10 \
+  --output-dir Fusion_Poly_EXP/training/neural_ode_v1_full
+```
+
+`--full-training`은 train 366,549쌍 / validation 70,835쌍을 요구한다.
+MLP 2→32→2, Adam lr=0.003, batch=64, float64, seed=42,
+기존 loss scale과 RKF45 tolerance를 검증한다. Subsampling 옵션이나 변경된
+학습 조건, 80 초과 epoch는 거부한다. 모든 쌍을 사용하고 train만 매 epoch
+기존 방식으로 shuffle한다. 정지/이동 균형 sampling이나 추가 loss는 없다.
+
+Early stopping은 validation **Total Loss**의 strict improvement (`min_delta=0`)를
+기준으로 한다. Epoch 0과 이후 최저값을 기준으로 10 epoch 연속 개선이 없으면
+종료한다. XY 기준 best checkpoint는 이 판단과 독립적이다. 최대 80 epoch까지
+실행한다. 초기 상태보다 개선되지 않으면 best는 epoch 0일 수 있다.
+
+학습 전 전체 validation에 원본 Fusion-Poly Physical CTRV + actual Δt와
+zero-residual Neural ODE를 실행한다. Physical CTRV는 원본
+`motion_module.motion_model.CTRV.stateTransition`을 호출하며
+`|yaw_rate|<0.001` 직진 근사도 보존한다. Geometry/global 좌표/실제 Δt/정답/
+loss scale은 동일하다. Training pipeline에는 연결하지 않는다.
+
+다음 산출물을 자동 저장한다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `baselines.json` | 학습 전 Physical CTRV / Neural ODE의 전체 validation 지표 |
+| `epochs.csv`, `metrics.json` | 매 epoch train/val total loss, 9 state의 MSE/RMSE, loss 정규화·기여, moving/stationary XY, NFE·gradient·시간 |
+| `epoch_speed_bins.csv` | Epoch·split·초기 속력 구간별 수, loss 및 prediction error |
+| `first_epoch_timing.json` | 실제 첫 epoch의 train/validation 시간과 저장·그림 생성을 포함한 wall 시간, 사용 쌍 수 |
+| `comparison.csv/json` | Physical CTRV·학습 전 모델·세 best·last의 최종 validation 지표 및 Physical CTRV 대비 개선율 |
+| `comparison_speed_bins.csv` | 최종 checkpoint별 속력 구간 평가와 XY 개선율 |
+| `comparison_states.csv` | 9개 state별 오차와 Physical CTRV 대비 RMSE 개선율 |
+| `comparison_scenes.csv` | Scene별 XY 개선/악화 |
+| `degraded_cases.csv` | Checkpoint별 XY 오차 증가가 큰 최대 50쌍. Source row, scene, timestamp, 가능한 경우 instance/annotation token |
+| `final_predictions.npz` | 전체 validation의 초기 state·정답·timestamp·source row·각 variant 예측 |
+| `analysis.txt` | 지표별 개선/악화, XY가 개선·악화된 pair 수와 해석의 한계 |
+| `learning_curves.png/pdf` | 매 epoch 갱신되는 학습 곡선 |
+| `comparison.png/pdf`, `speed_bins.png/pdf` | 최종 개선율과 속력별 오차·샘플 수 |
+
+속력 구간(m/s)은 `[0,.5), [.5,2), [2,5), [5,10), [10,20), [20,∞)`다.
+Moving은 초기 속력 ≥0.5, stationary/slow는 <0.5로 분류한다. 미래 정답으로
+group을 나누지 않는다. 비어 있는 구간의 오차는 `null`이며 0으로 간주하지 않는다.
+State 중 z/w/l/h는 RMSE만 진단하고 loss 기여는 0이다. 학습 loss는 계속
+x/y/speed/yaw/yaw rate 5성분의 기존 정규화 MSE다. 개별 성분의
+`normalized_mse / 5`가 total loss에 대한 기여다.
+
+NFE는 batch RHS forward 호출 횟수 합/평균이며 accepted/rejected step도 기록한다.
+역전파는 저장된 그래프를 사용하므로 adjoint backward NFE는 없다. Gradient norm은
+clipping 전 전체 파라미터의 L2 norm이며 epoch별 평균/최댓값, clipping batch 수를
+기록한다. Train 지표는 각 update 전 prediction의 누적 평균으로, 한 고정 모델의
+train-set 재평가가 아니다. Validation은 epoch 종료 후 고정 가중치로 계산한다.
+CUDA 시간을 epoch 경계에서 동기화한다. Baseline 시간은 첫 학습 epoch 시간과
+분리한다. 첫 epoch에는 초기 실행 비용이 포함될 수 있으므로 이후 epoch 시간도
+함께 확인한다. 전체 데이터 1 epoch 실측은 full 명령 실행 뒤 생성된다.
+
+학습 종료 후 각 checkpoint를 재로드해 전체 validation을 평가한다. 같은 epoch의
+checkpoint는 평가를 공유하며 저장 시의 loss/XY와 재현되는지 검사한다.
+개선율은 `100*(Physical CTRV - model)/Physical CTRV`다. 양수는 개선, 음수는
+악화이며 기준값이 0이거나 빈 group이면 `null`이다. Total Loss 감소와 XY 개선을
+별도로 기록한다. Validation으로 checkpoint를 선택했으므로 독립 test 성능이나
+통계적 유의성·AMOTA/IDS 개선으로 해석하지 않는다.
+
+검증 명령:
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+python -W ignore::PendingDeprecationWarning -m unittest ctmot.training.test_training -v
+```

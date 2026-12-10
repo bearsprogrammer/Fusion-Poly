@@ -13,7 +13,6 @@ from pathlib import Path
 import shlex
 import sys
 import time
-from typing import Dict
 
 import numpy as np
 import torch
@@ -23,6 +22,8 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.models import NeuralCTRVDynamics
 from ctmot.solvers import RKF45
+from ctmot.training.reporting import (Diagnostics, EarlyStopping, epoch_csv_rows,
+                                     write_json, write_csv, plot_curves, final_comparison)
 
 
 STATE_LAYOUT = ['x', 'y', 'z', 'w', 'l', 'h', 'speed', 'yaw', 'yaw_rate']
@@ -131,7 +132,7 @@ def toy_pairs(count: int, seed: int, split: str) -> MotionPairs:
 
 
 def predict_batch(model: NeuralCTRVDynamics, solver: RKF45,
-                  initial: torch.Tensor, delta_t_s: torch.Tensor) -> torch.Tensor:
+                  initial: torch.Tensor, delta_t_s: torch.Tensor, return_stats=False):
     """Local translation only; no rotation or future-target access.
 
     Each row has its own dt. Integrate normalized time s in [0,1]:
@@ -145,8 +146,9 @@ def predict_batch(model: NeuralCTRVDynamics, solver: RKF45,
                              solver.max_step_s / delta_t_s.max().item(), solver.max_steps)
     def rhs(elapsed: float, state: torch.Tensor) -> torch.Tensor:
         return delta_t_s[:, None] * model(elapsed * delta_t_s, state)
-    result, _ = normalized_solver.integrate(rhs, local, 1.0)
-    return torch.cat((result[:, :3] + initial[:, :3], result[:, 3:]), dim=-1)
+    result, stats = normalized_solver.integrate(rhs, local, 1.0)
+    prediction = torch.cat((result[:, :3] + initial[:, :3], result[:, 3:]), dim=-1)
+    return (prediction, stats) if return_stats else prediction
 
 
 def residual(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -158,16 +160,31 @@ def residual(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
                         prediction[:, 8] - target[:, 8]), dim=-1)
 
 
+def physical_ctrv(initial, delta_t_s):
+    """Original Fusion-Poly transition including its |omega|<.001 straight approximation."""
+    import pre_processing  # Original geometry import initialization order.
+    from motion_module.motion_model import CTRV
+    return np.stack([np.asarray(CTRV(True, False, False, float(dt)).stateTransition(
+        np.matrix(state).T)).reshape(9) for state, dt in zip(initial, delta_t_s)])
+
+
 def run_epoch(model: NeuralCTRVDynamics, solver: RKF45, pairs: MotionPairs,
               batch_size: int, scales: torch.Tensor,
-              optimizer=None, generator=None) -> Dict[str, float]:
+              optimizer=None, generator=None, collect_predictions=False,
+              physical=False, progress_every=0, label=''):
     training = optimizer is not None
+    if physical and training:
+        raise ValueError('Physical baseline cannot train')
     model.train(training)
     n = len(pairs.initial)
     order = torch.randperm(n, generator=generator).numpy() if training else np.arange(n)
     device = next(model.parameters()).device
-    squared = np.zeros(5)
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
+    started = time.perf_counter()
+    diagnostics = Diagnostics(scales.detach().cpu().numpy())
     total_loss = 0.0
+    predictions = np.empty_like(pairs.initial) if collect_predictions else None
     for start in range(0, n, batch_size):
         idx = order[start:start + batch_size]
         initial = torch.as_tensor(pairs.initial[idx], dtype=torch.float64, device=device)
@@ -175,8 +192,14 @@ def run_epoch(model: NeuralCTRVDynamics, solver: RKF45, pairs: MotionPairs,
         # Subtract integer timestamps before converting to floating-point seconds.
         dt = torch.as_tensor((pairs.query_timestamps_us[idx] - pairs.timestamps_us[idx]) * 1e-6,
                              dtype=torch.float64, device=device)
+        gradient_norm = None
         with torch.set_grad_enabled(training):
-            prediction = predict_batch(model, solver, initial, dt)
+            if physical:
+                prediction = torch.as_tensor(physical_ctrv(pairs.initial[idx], dt.cpu().numpy()),
+                                             device=device, dtype=torch.float64)
+                stats = dict(nfev=0, accepted_steps=0, rejected_steps=0)
+            else:
+                prediction, stats = predict_batch(model, solver, initial, dt, return_stats=True)
             errors = residual(prediction, target)
             loss = ((errors / scales)**2).mean()
             if not torch.isfinite(loss):
@@ -184,14 +207,25 @@ def run_epoch(model: NeuralCTRVDynamics, solver: RKF45, pairs: MotionPairs,
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0, error_if_nonfinite=True)
+                gradient_norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), 10.0, error_if_nonfinite=True).item()
                 optimizer.step()
         total_loss += loss.detach().item() * len(idx)
-        squared += errors.detach().square().sum(0).cpu().numpy()
-    rmse = np.sqrt(squared / n)
-    return {'loss': total_loss / n, 'xy_rmse_m': float(np.sqrt(squared[:2].sum() / n)),
-            'speed_rmse_m_s': float(rmse[2]), 'yaw_rmse_rad': float(rmse[3]),
-            'yaw_rate_rmse_rad_s': float(rmse[4])}
+        errors9 = (prediction - target).detach().cpu().numpy()
+        errors9[:, 7] = errors[:, 3].detach().cpu().numpy()
+        diagnostics.add(errors9, pairs.initial[idx, 6], stats, gradient_norm)
+        if predictions is not None:
+            predictions[idx] = prediction.detach().cpu().numpy()
+        if progress_every and diagnostics.batches % progress_every == 0:
+            print('{} {}/{} pairs | {:.1f}s'.format(label, min(start+batch_size, n), n,
+                                                   time.perf_counter()-started), flush=True)
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
+    result = diagnostics.finish()
+    result['loss'] = total_loss / n  # Preserve the original training loss/reduction exactly.
+    result['seconds'] = time.perf_counter() - started
+    result['pairs_per_second'] = n / result['seconds']
+    return (result, predictions) if collect_predictions else result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -202,6 +236,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--output-dir', type=Path, required=True, help='New or empty output directory')
     parser.add_argument('--device', default='cuda', choices=['cpu', 'cuda'])
     parser.add_argument('--epochs', type=int, default=80)
+    parser.add_argument('--patience', type=int, default=10, help='Strict validation-loss early stopping')
+    parser.add_argument('--full-training', action='store_true', help='Require exact V1 full-data protocol')
+    parser.add_argument('--log-every-batches', type=int, default=250)
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--lr', type=float, default=0.003)
     parser.add_argument('--hidden-dim', type=int, default=32)
@@ -226,6 +263,8 @@ def main() -> None:
     for name in ('epochs', 'batch_size', 'hidden_dim', 'toy_train_size', 'toy_val_size'):
         if getattr(args, name) < 1:
             parser.error(name + ' must be positive')
+    if args.patience < 1 or args.log_every_batches < 0:
+        parser.error('patience must be positive; log interval must be nonnegative')
     if args.seed < 0 or not math.isfinite(args.lr) or args.lr <= 0:
         parser.error('seed must be nonnegative; lr must be positive and finite')
     if any(x is not None and x < 1 for x in (args.max_train_pairs, args.max_val_pairs)):
@@ -240,6 +279,13 @@ def main() -> None:
         parser.error('CUDA unavailable; explicitly use --device cpu for a CPU test')
     if args.output_dir.exists() and (not args.output_dir.is_dir() or any(args.output_dir.iterdir())):
         parser.error('output directory is nonempty; choose a new path to preserve prior runs')
+    if args.full_training:
+        if (args.toy or args.max_train_pairs is not None or args.max_val_pairs is not None
+                or args.epochs > 80 or args.patience != 10 or args.hidden_dim != 32
+                or args.batch_size != 64 or args.lr != 0.003 or args.seed != 42
+                or args.loss_scales != [1., 1., 1., .1, .1]
+                or (args.rtol, args.atol, args.max_step_s) != (1e-7, 1e-9, .05)):
+            parser.error('--full-training requires unchanged V1 conditions, <=80 epochs, patience 10, no subsampling')
     solver = RKF45(args.rtol, args.atol, args.max_step_s)
     torch.manual_seed(args.seed)
     torch.use_deterministic_algorithms(True)
@@ -250,6 +296,8 @@ def main() -> None:
         train, val = load_pairs(args.train_data, 'train'), load_pairs(args.val_data, 'val')
     if set(train.scene_names) & set(val.scene_names):
         raise ValueError('Train/validation scene overlap is forbidden')
+    if args.full_training and (len(train.initial), len(val.initial)) != (366549, 70835):
+        parser.error('Full protocol expects exactly 366549 train and 70835 validation pairs')
     source_counts = {'train': len(train.initial), 'val': len(val.initial)}
     train, train_indices = subset_pairs(train, args.max_train_pairs, args.seed)
     val, val_indices = subset_pairs(val, args.max_val_pairs, args.seed + 1)
@@ -262,6 +310,18 @@ def main() -> None:
                   coordinate_frame='global', object_class='car', dtype='float64',
                   train_count=len(train.initial), val_count=len(val.initial),
                   source_pair_counts=source_counts,
+                  optimizer='Adam', optimizer_betas=[.9, .999], optimizer_eps=1e-8,
+                  weight_decay=0, gradient_clip_norm=10.,
+                  moving_threshold_m_s=.5, speed_bins_m_s=['0-0.5', '0.5-2', '2-5', '5-10', '10-20', '20+'],
+                  early_stopping_monitor='validation.loss', early_stopping_min_delta=0.,
+                  gradient_norm_policy='pre-clipping L2 norm, aggregate across batches',
+                  nfe_policy='forward RHS calls per batch; backward uses stored autograd graph',
+                  parameter_count=sum(p.numel() for p in model.parameters()),
+                  source_sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                                 for p in (Path(__file__).resolve(),
+                                           Path(__file__).with_name('reporting.py').resolve(),
+                                           Path(__file__).resolve().parents[1] / 'models/dynamics.py',
+                                           Path(__file__).resolve().parents[1] / 'solvers/rkf45.py')},
                   selected_source_rows={'train': train_indices, 'val': val_indices},
                   train_scenes=sorted({str(name) for name in train.scene_names}),
                   val_scenes=sorted({str(name) for name in val.scene_names}),
@@ -279,35 +339,112 @@ def main() -> None:
                     digest.update(chunk)
             config['input_sha256'][str(path.resolve())] = digest.hexdigest()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    def save_json(name: str, value: dict) -> None:
-        (args.output_dir / name).write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
-    save_json('config.json', config)
+    write_json(args.output_dir / 'config.json', config)
     started = time.perf_counter()
-    initial_val = run_epoch(model, solver, val, args.batch_size, scales)
-    best_loss, best_epoch = initial_val['loss'], 0
+    print('Starting {} training / {} validation pairs on {} (batch {})'.format(
+        len(train.initial), len(val.initial), args.device, args.batch_size), flush=True)
+    physical, physical_predictions = run_epoch(
+        model, solver, val, args.batch_size, scales, collect_predictions=True, physical=True,
+        progress_every=args.log_every_batches, label='Physical CTRV baseline')
+    initial_val, initial_predictions = run_epoch(
+        model, solver, val, args.batch_size, scales, collect_predictions=True,
+        progress_every=args.log_every_batches, label='Neural ODE baseline')
+    write_json(args.output_dir / 'baselines.json', {'physical_ctrv': physical, 'neural_before': initial_val})
+    best_criteria = {'best_loss': 'loss', 'best_xy': 'xy_rmse_m',
+                     'best_moving_xy': 'moving_car_xy_rmse_m'}
+    best_values = {name: initial_val[field] for name, field in best_criteria.items()}
+    best_epochs = {name: 0 for name in best_criteria}
+
     def save_checkpoint(name: str, epoch: int, metrics: dict) -> None:
+        destination = args.output_dir / (name + '.pt')
+        temporary = destination.with_suffix('.pt.tmp')
         torch.save({'model_state_dict': {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
                     'model_class': 'NeuralCTRVDynamics', 'hidden_dim': args.hidden_dim,
-                    'epoch': epoch, 'validation': metrics, 'config': config}, args.output_dir / name)
-    save_checkpoint('best.pt', 0, initial_val)
-    report = {'initial_validation': initial_val, 'epochs': []}
-    print('device={} | initial val loss={:.6g}, XY RMSE={:.6g} m'.format(
-        args.device, initial_val['loss'], initial_val['xy_rmse_m']), flush=True)
+                    'epoch': epoch, 'validation': metrics, 'config': config}, temporary)
+        temporary.replace(destination)
+
+    for name in best_criteria:
+        save_checkpoint(name, 0, initial_val)
+    # Keep legacy best.pt as the exact validation-loss checkpoint.
+    save_checkpoint('best', 0, initial_val)
+    stopping = EarlyStopping(initial_val['loss'], args.patience)
+    report = {'initial_validation': initial_val, 'physical_ctrv': physical,
+              'epochs': [], 'best_epochs': best_epochs, 'status': 'running'}
+    print('Baseline val loss={:.6g}, XY={:.6g} m | physical XY={:.6g} m'.format(
+        initial_val['loss'], initial_val['xy_rmse_m'], physical['xy_rmse_m']), flush=True)
+    write_json(args.output_dir / 'metrics.json', report)
     for epoch in range(1, args.epochs + 1):
-        train_metrics = run_epoch(model, solver, train, args.batch_size, scales, optimizer, generator)
-        val_metrics = run_epoch(model, solver, val, args.batch_size, scales)
-        if val_metrics['loss'] < best_loss:
-            best_loss, best_epoch = val_metrics['loss'], epoch
-            save_checkpoint('best.pt', epoch, val_metrics)
-        save_checkpoint('last.pt', epoch, val_metrics)
+        epoch_start = time.perf_counter()
+        train_metrics = run_epoch(model, solver, train, args.batch_size, scales, optimizer, generator,
+                                  progress_every=args.log_every_batches, label='Epoch {} train'.format(epoch))
+        val_metrics = run_epoch(model, solver, val, args.batch_size, scales,
+                                progress_every=args.log_every_batches, label='Epoch {} val'.format(epoch))
+        for name, field in best_criteria.items():
+            value = val_metrics[field]
+            if value is not None and (best_values[name] is None or value < best_values[name]):
+                best_values[name], best_epochs[name] = value, epoch
+                save_checkpoint(name, epoch, val_metrics)
+                if name == 'best_loss':
+                    save_checkpoint('best', epoch, val_metrics)
+        save_checkpoint('last', epoch, val_metrics)
+        stop = stopping.update(val_metrics['loss'])
         report['epochs'].append({'epoch': epoch, 'train': train_metrics, 'validation': val_metrics})
-        report.update(best_epoch=best_epoch, best_validation_loss=best_loss,
+        report.update(best_epoch=best_epochs['best_loss'], best_validation_loss=best_values['best_loss'],
+                      best_epochs=best_epochs.copy(), bad_epochs=stopping.bad_epochs,
                       elapsed_seconds=time.perf_counter() - started)
-        save_json('metrics.json', report)
-        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
-            print('epoch {} | train={:.6g} val={:.6g} XY RMSE={:.6g} m'.format(
-                epoch, train_metrics['loss'], val_metrics['loss'], val_metrics['xy_rmse_m']), flush=True)
-    print('Saved {} (best epoch {})'.format(args.output_dir, best_epoch), flush=True)
+        plot_curves(args.output_dir, report)
+        epoch_seconds = time.perf_counter() - epoch_start
+        report['epochs'][-1]['epoch_wall_seconds'] = epoch_seconds
+        rows, bins = epoch_csv_rows(report)
+        write_csv(args.output_dir / 'epochs.csv', rows)
+        write_csv(args.output_dir / 'epoch_speed_bins.csv', bins)
+        if epoch == 1:
+            report['first_epoch_timing'] = {'train_seconds': train_metrics['seconds'],
+                                           'validation_seconds': val_metrics['seconds'],
+                                           'wall_seconds_including_artifacts': epoch_seconds,
+                                           'train_pairs': len(train.initial), 'val_pairs': len(val.initial),
+                                           'full_data': (len(train.initial), len(val.initial)) == (366549, 70835)}
+            write_json(args.output_dir / 'first_epoch_timing.json', report['first_epoch_timing'])
+        write_json(args.output_dir / 'metrics.json', report)
+        print('epoch {} | train={:.6g} val={:.6g} XY={:.6g} m moving={} | train {:.1f}s val {:.1f}s wall {:.1f}s | patience {}/{}'.format(
+            epoch, train_metrics['loss'], val_metrics['loss'], val_metrics['xy_rmse_m'],
+            val_metrics['moving_car_xy_rmse_m'], train_metrics['seconds'], val_metrics['seconds'],
+            epoch_seconds, stopping.bad_epochs, args.patience), flush=True)
+        if stop:
+            report['status'] = 'early_stopped'
+            break
+    else:
+        report['status'] = 'max_epochs_reached'
+    report['finalization_status'] = 'running'
+    write_json(args.output_dir / 'metrics.json', report)
+    predictions = {'physical_ctrv': physical_predictions, 'neural_before': initial_predictions}
+    metrics = {'physical_ctrv': physical, 'neural_before': initial_val}
+    cache = {0: (initial_val, initial_predictions)}
+    for name in [*best_criteria, 'last']:
+        checkpoint = torch.load(args.output_dir / (name + '.pt'), map_location='cpu', weights_only=True)
+        checkpoint_epoch = checkpoint['epoch']
+        if checkpoint_epoch not in cache:
+            model.load_state_dict(checkpoint['model_state_dict'])
+            cache[checkpoint_epoch] = run_epoch(
+                model, solver, val, args.batch_size, scales, collect_predictions=True,
+                progress_every=args.log_every_batches, label='Final ' + name)
+        values, prediction = cache[checkpoint_epoch]
+        for field in ('loss', 'xy_rmse_m'):
+            if not np.isclose(values[field], checkpoint['validation'][field], rtol=1e-10, atol=1e-12):
+                raise RuntimeError('Checkpoint metric reproduction failed: ' + name)
+        metrics[name], predictions[name] = values, prediction
+    source_rows = np.arange(len(val.initial)) if val_indices is None else np.array(val_indices)
+    audit = {}
+    if args.val_data is not None:
+        with np.load(args.val_data, allow_pickle=False) as archive:
+            for key in ('instance_tokens', 'initial_annotation_tokens', 'target_annotation_tokens'):
+                if key in archive:
+                    audit[key] = archive[key][source_rows]
+    final_comparison(args.output_dir, val, predictions, metrics, source_rows, audit)
+    report['finalization_status'] = 'complete'
+    report['elapsed_seconds'] = time.perf_counter() - started
+    write_json(args.output_dir / 'metrics.json', report)
+    print('Saved {} | {} | best epochs {}'.format(args.output_dir, report['status'], best_epochs), flush=True)
 
 
 if __name__ == '__main__':
