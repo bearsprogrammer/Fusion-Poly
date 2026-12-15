@@ -37,6 +37,7 @@ class Diagnostics:
                        for name in ['moving', 'stationary'] + [b[2] for b in SPEED_BINS]}
         self.nfe = self.accepted = self.rejected = self.batches = 0
         self.gradient_norms = []
+        self.batch_nfe = []
 
     def add(self, errors, initial_speed, stats, gradient_norm=None):
         sq = np.square(errors)
@@ -49,6 +50,7 @@ class Diagnostics:
             self.groups[name]['count'] += int(mask.sum())
             self.groups[name]['squared'] += sq[mask].sum(0)
         self.nfe += stats['nfev']
+        self.batch_nfe.append(stats['nfev'])
         self.accepted += stats['accepted_steps']
         self.rejected += stats['rejected_steps']
         self.batches += 1
@@ -81,6 +83,8 @@ class Diagnostics:
         result['stationary_car_xy_rmse_m'] = result['stationary']['xy_rmse_m']
         result['solver'] = {'forward_nfe': self.nfe, 'batches': self.batches,
                             'forward_nfe_per_batch': self.nfe / self.batches,
+                            'forward_nfe_p95_per_batch': float(np.percentile(self.batch_nfe, 95)),
+                            'forward_nfe_max_per_batch': int(max(self.batch_nfe)),
                             'accepted_steps': self.accepted, 'rejected_steps': self.rejected}
         norms = self.gradient_norms
         result['gradient'] = {'preclip_norm_mean': float(np.mean(norms)) if norms else None,
@@ -115,7 +119,9 @@ def epoch_csv_rows(report):
             row.update({k: v for k, v in metrics.items() if not isinstance(v, dict)})
             for state, values in metrics['states'].items():
                 row.update({state + '_' + k: v for k, v in values.items()})
-            for group in ('solver', 'gradient'):
+            for group in ('solver', 'gradient', 'health'):
+                if group not in metrics:
+                    continue
                 row.update({group + '_' + k: v for k, v in metrics[group].items()})
             rows.append(row)
             for name, values in metrics['speed_bins'].items():
@@ -211,10 +217,12 @@ def final_comparison(output, pairs, predictions, metrics, source_rows, audit=Non
     write_csv(output / 'comparison_states.csv', state_rows)
     write_csv(output / 'comparison_scenes.csv', scene_rows)
     write_csv(output / 'degraded_cases.csv', cases or [{'variant': '', 'note': 'No XY degradation > 1e-9 m'}])
+    history = {} if pairs.history_context is None else dict(
+        history_context=pairs.history_context, history_state_timestamps_us=pairs.history_timestamps_us)
     np.savez_compressed(output / 'final_predictions.npz', source_rows=source_rows,
                         initial_state=pairs.initial, target_state=pairs.target,
                         state_timestamp_us=pairs.timestamps_us, query_timestamp_us=pairs.query_timestamps_us,
-                        **predictions)
+                        **history, **predictions)
     lines = ['Physical CTRV 대비 prediction 비교: 개선율 양수는 개선, 음수는 악화.',
              '초기 causal 속력 기준 moving >=0.5 m/s, stationary/slow <0.5 m/s.',
              'Validation으로 선택한 checkpoint 결과이며 독립 test 성능이나 AMOTA/IDS 개선을 의미하지 않음.']
@@ -231,7 +239,9 @@ def final_comparison(output, pairs, predictions, metrics, source_rows, audit=Non
                      str(changes['xy_rmse_m'] is not None and changes['xy_rmse_m'] > 0))
     lines += ['', 'Total Loss 감소만으로 위치 예측 개선을 판단하지 않는다.',
               '속력·yaw rate 라벨은 후방 구간 평균 차분으로 추정하며 정확한 순간 미분값이 아니다.',
-              'GT 사전학습과 실제 tracker posterior의 입력 분포는 다르며 현재 모델에는 history 입력이 없다.',
+              ('GT 사전학습과 실제 tracker posterior의 입력 분포는 다르며 현재 모델에는 history 입력이 없다.'
+               if pairs.history_context is None else
+               'V2는 직전 causal history context를 사용한다. GT 사전학습과 tracker posterior의 입력 분포는 다르다.'),
               '속력 구간·scene별 변화와 degraded_cases.csv를 함께 확인한다. 오차만으로 악화의 인과 원인을 확정하지 않는다.']
     (output / 'analysis.txt').write_text('\n'.join(lines) + '\n')
     plot_comparison(output, metrics, summary)
@@ -256,6 +266,7 @@ def plot_comparison(output, metrics, summary):
     fig.savefig(output / 'comparison.png', dpi=160)
     fig.savefig(output / 'comparison.pdf')
     plt.close(fig)
+
     fig, axes = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
     labels = [b[2] for b in SPEED_BINS]
     for name, values in metrics.items():
@@ -270,3 +281,44 @@ def plot_comparison(output, metrics, summary):
     fig.savefig(output / 'speed_bins.png', dpi=160)
     fig.savefig(output / 'speed_bins.pdf')
     plt.close(fig)
+
+def write_v2_readme(output, config, report, metrics):
+    """Run-specific, same-row comparison; full results are analyzed after user training."""
+    lines = ['# Neural ODE V2 — GT history 학습', '',
+             '- 학습/검증 쌍: {}/{}. CUDA={}, float64, seed={}.'.format(
+                 config['train_count'], config['val_count'], config['device'], config['seed']),
+             '- 모델: Linear(5,32) → Tanh → Linear(32,2), 258 parameters, fresh zero-residual 초기화.',
+             '- 입력: current speed/yaw rate + 고정 history speed/yaw rate/actual Δt.',
+             '- 적분 중 current state는 변하고 history context는 고정된다. State는 기존 CTRV9이다.',
+             '- Loss scales [1,1,1,0.1,0.1], Adam 0.003, batch 64, clip 10.',
+             '- RKF45 T2: rtol=1e-5, atol=1e-7, max_step=0.05 s.',
+             '- Moving: source speed ≥0.5 m/s. NFE 통계는 객체별이 아닌 batch별 RHS 호출 수.',
+             '- 상태: {}; 완료 epoch: {}; best epoch: {}.'.format(
+                 report['status'], len(report['epochs']), report['best_epochs']),
+             '', '## 동일 validation 쌍 비교', '',
+             '| Variant | Loss | XY RMSE (m) | Moving XY (m) | Slow XY (m) | Mean NFE/batch |',
+             '|---|---:|---:|---:|---:|---:|']
+    def number(value):
+        return 'n/a' if value is None else '{:.6f}'.format(value)
+    for name, value in metrics.items():
+        lines.append('| {} | {} | {} | {} | {} | {} |'.format(name, *[
+            number(value[k]) for k in ('loss', 'xy_rmse_m', 'moving_car_xy_rmse_m',
+                                       'stationary_car_xy_rmse_m')],
+            number(value['solver']['forward_nfe_per_batch'])))
+    lines += ['', '## 해석과 재현', '',
+              '- 소규모 sanity test는 학습 동작 확인용이며 모델 우위의 증거가 아니다.' if not config['full_training'] else
+              '- 전체 학습 결과이다. Total Loss와 위치 예측 개선을 구분하고 속력별 악화 사례를 확인한다.',
+              '- 모든 비교는 동일한 V2 history-valid 행, source/target, actual prediction Δt를 사용한다.',
+              '- 기존 V1은 다른 데이터 범위와 tolerance로 학습되었으므로 architecture-only ablation이 아니다.',
+              '- Positive XY speed와 구간 평균 backward-difference 라벨을 재사용한다. 순간 속도/가속도 정답이 아니다.',
+              '- Global 위치는 적분 전 평행이동으로 local화하고 적분 후 복원한다. 회전 및 좌표축 변경은 없다.',
+              '- Tracker/association/covariance/Jacobian은 변경하거나 이 모델에 연결하지 않았다.',
+              '- config.json: 실행 조건·명령·원본 NPZ/V1 checkpoint 해시·subset 원본 행.',
+              '- epochs.csv/metrics.json: RMSE, state loss, NFE mean/P95/max, steps, gradient norm, epoch time.',
+              '- 오류 발생 시 첫 실패에서 중단하며 failure.json에 batch 행과 원인을 남긴다.',
+              '- Checkpoint: best_loss/best_xy/best_moving_xy/last.pt. Epoch 0도 best 선택에 포함.',
+              '- V2 checkpoint에는 optimizer, CPU/CUDA RNG, shuffle generator 상태가 포함된다. 자동 resume CLI는 없다.',
+              '- comparison*.csv/json, degraded_cases.csv, final_predictions.npz: 동일 행별 최종 비교.',
+              '- learning_curves.png/pdf, comparison.png/pdf, speed_bins.png/pdf.',
+              '', '```bash', config['command'], '```', '']
+    (output / 'README.md').write_text('\n'.join(lines))

@@ -1,0 +1,66 @@
+# Relative paths are resolved from the repository root. No tracking is executed.
+models:
+- name: vanilla_ctrv
+  kind: vanilla_ctrv
+- name: physical_ctrv
+  kind: physical_ctrv
+- name: physical_ctrv_ode
+  kind: physical_ctrv_ode
+- name: neural_ode_v1
+  kind: neural_ode_v1
+  checkpoint: Fusion_Poly_EXP/training/neural_ode_v1_full/best_moving_xy.pt
+- name: neural_ode_v2
+  kind: neural_ode_v2
+  checkpoint: Fusion_Poly_EXP/training/neural_ode_v2_full/best_moving_xy.pt
+motion_groups:
+  speed_edges_m_s:
+  - 0
+  - 0.5
+  - 2
+  - 5
+  - 15
+  - null
+  acceleration_threshold_m_s2: 0.5
+  turn_rate_threshold_rad_s: 0.05
+  yaw_acceleration_threshold_rad_s2: 0.05
+  delta_t_edges_s:
+  - 0
+  - 0.45
+  - 0.5
+  - 0.55
+  - null
+tracking_sources:
+- name: original_high
+  model_family: vanilla_ctrv
+  evaluation_dir: ctmot/proto/outputs/stage4/evaluation/B0
+  runtime: ctmot/proto/outputs/stage4/runs/full/B0/runtime.json
+  diagnostic: Fusion_Poly_EXP/training/stage2a_failure_analysis/comparison_complete.json
+  diagnostic_key: B0
+  conditions: Original High; nominal 0.25s per key/mid tracking event, unlike this
+    GT keyframe benchmark nominal 0.5s.
+- name: actual_dt_high
+  model_family: physical_ctrv
+  evaluation_dir: ctmot/proto/outputs/stage4/evaluation/B1
+  runtime: ctmot/proto/outputs/stage4/runs/full/B1/runtime.json
+  scene_diagnostic: ctmot/proto/outputs/stage4/evaluation/B1/scene_metrics.json
+  conditions: 'Stage4 B1: all classes retain original motion models with actual dt
+    for means; original covariance schedule. Not Car-only intervention.'
+- name: physical_ctrv_ode_tracking
+  model_family: physical_ctrv_ode
+  evaluation_dir: null
+  conditions: No identified matching Physical CTRV-ODE full tracking artifact. Stage4
+    B2 is CT-CV, not this model.
+- name: v1_T3_variational
+  model_family: neural_ode_v1
+  evaluation_dir: Fusion_Poly_EXP/training/stage1_variational_20261212/full/evaluation/T3
+  runtime: Fusion_Poly_EXP/training/stage1_variational_20261212/full/runs/full/T3/runtime.json
+  rollout_manifest: Fusion_Poly_EXP/training/stage1_variational_20261212/full/manifest.json
+  diagnostic: Fusion_Poly_EXP/training/stage2a_failure_analysis/comparison_complete.json
+  diagnostic_key: V1
+  conditions: Car-only learned V1, CPU per-track actual dt, T3 rtol=1e-4/atol=1e-6,
+    variational Jacobian. Other 6 classes original. Prediction benchmark here uses
+    T2.
+- name: v2_tracking
+  model_family: neural_ode_v2
+  evaluation_dir: null
+  conditions: V2 is not connected to tracking; no official tracking artifacts available.

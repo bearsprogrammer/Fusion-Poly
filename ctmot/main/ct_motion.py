@@ -10,9 +10,14 @@ from ctmot.solvers import RKF45
 
 
 class CTMotionPrediction:
-    def __init__(self, dynamics=None, solver=None):
+    def __init__(self, dynamics=None, solver=None, jacobian_method='autograd'):
         self.dynamics = dynamics if dynamics is not None else NeuralCTRVDynamics()
         self.solver = solver if solver is not None else RKF45()
+        if jacobian_method not in ('autograd', 'variational'):
+            raise ValueError('Unknown flow Jacobian method: ' + str(jacobian_method))
+        if jacobian_method == 'variational' and not callable(getattr(self.dynamics, 'state_jacobian', None)):
+            raise TypeError('Variational integration requires dynamics.state_jacobian')
+        self.jacobian_method = jacobian_method
 
     def predict(self, state, state_timestamp_us: int, query_timestamp_us: int,
                 with_jacobian=False) -> dict:
@@ -33,7 +38,21 @@ class CTMotionPrediction:
             x = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype, device=param.device)
             origin = x[:3].clone()
             local = torch.cat((torch.zeros_like(origin), x[3:]))
-            predicted, stats = self.solver.integrate(self.dynamics, local, dt)
+            variational = with_jacobian and self.jacobian_method == 'variational'
+            if variational:
+                # dF/dt = (df/dx) F, F(0)=I. Include every F component in the
+                # SAME RKF45 error controller as the state. This avoids accepting
+                # inaccurate sensitivities near a dynamics equilibrium.
+                augmented_initial = torch.cat((local, torch.eye(9, dtype=x.dtype, device=x.device).flatten()))
+                def augmented_rhs(t, value):
+                    state_value, transition = value[:9], value[9:].reshape(9, 9)
+                    return torch.cat((self.dynamics(t, state_value),
+                                      (self.dynamics.state_jacobian(state_value) @ transition).flatten()))
+                augmented, stats = self.solver.integrate(augmented_rhs, augmented_initial, dt)
+                predicted = augmented[:9]
+                jacobian = augmented[9:].reshape(9, 9)
+            else:
+                predicted, stats = self.solver.integrate(self.dynamics, local, dt)
             predicted = predicted.clone()
             predicted[:3] += origin
             if dt > 0:
@@ -55,16 +74,19 @@ class CTMotionPrediction:
             # EKF covariance must follow the same flow as the state mean.
             # Keep the local origin differentiable; translations have identity
             # derivatives. Yaw wrapping is a representation change only.
-            with torch.enable_grad():
-                initial_tensor = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype,
-                                                 device=param.device)
-                def flow(value):
-                    local = torch.cat((torch.zeros_like(value[:3]), value[3:]))
-                    integrated, _ = self.solver.integrate(self.dynamics, local, dt)
-                    return torch.cat((integrated[:3]+value[:3], integrated[3:]))
-                jacobian = torch.autograd.functional.jacobian(flow, initial_tensor,
-                                                              vectorize=True)
+            if not variational:
+                with torch.enable_grad():
+                    initial_tensor = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype,
+                                                     device=param.device)
+                    def flow(value):
+                        local = torch.cat((torch.zeros_like(value[:3]), value[3:]))
+                        integrated, _ = self.solver.integrate(self.dynamics, local, dt)
+                        return torch.cat((integrated[:3]+value[:3], integrated[3:]))
+                    jacobian = torch.autograd.functional.jacobian(flow, initial_tensor,
+                                                                  vectorize=True)
             if not torch.isfinite(jacobian).all():
                 raise RuntimeError('Prediction Jacobian is non-finite')
             result_info['transition_jacobian'] = np.matrix(jacobian.detach().cpu().numpy(), copy=True)
+            result_info['jacobian_method'] = self.jacobian_method
+            result_info['rhs_evaluations_total'] = stats['nfev'] * (1 if variational else 2)
         return result_info

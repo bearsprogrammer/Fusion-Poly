@@ -49,3 +49,26 @@ class NeuralCTRVDynamics(nn.Module):
 
     def rhs(self, elapsed_s, state):
         return self(elapsed_s, state)
+
+    def state_jacobian(self, state):
+        """Analytic df/dx for the existing MLP; no additional parameters.
+
+        Used by inference-time variational integration. The formula supports
+        leading batch dimensions and preserves the tensor's dtype/device.
+        """
+        if state.shape[-1] != self.state_dim:
+            raise ValueError('Expected CTRV9 state in the last dimension')
+        speed, yaw = state[..., 6], state[..., 7]
+        hidden = torch.tanh(self.hidden(state[..., [6, 8]]))
+        derivative = (self.output.weight * (1-hidden.square()).unsqueeze(-2)) @ self.hidden.weight
+        jac = state.new_zeros(state.shape[:-1] + (9, 9))
+        jac[..., 0, 6] = torch.cos(yaw)
+        jac[..., 0, 7] = -speed * torch.sin(yaw)
+        jac[..., 1, 6] = torch.sin(yaw)
+        jac[..., 1, 7] = speed * torch.cos(yaw)
+        jac[..., 7, 8] = 1
+        jac[..., 6, 6] = derivative[..., 0, 0]
+        jac[..., 6, 8] = derivative[..., 0, 1]
+        jac[..., 8, 6] = derivative[..., 1, 0]
+        jac[..., 8, 8] = derivative[..., 1, 1]
+        return jac

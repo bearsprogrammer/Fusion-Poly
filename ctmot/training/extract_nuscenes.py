@@ -24,6 +24,8 @@ SOURCE = ('GT causal pretraining, NOT tracker posterior; global current annotati
           'exactly 2 consecutive keyframes through each state timestamp; '
           'target=next keyframe GT with backward-difference speed/yaw_rate; '
           'future target only enters supervised loss; no mid interpolation')
+HISTORY_SOURCE = SOURCE + ('; V2 fixed context from t_-2 -> t_-1; current from t_-1 -> source; '
+                          '4 consecutive same-instance keyframe annotations, no future input')
 
 
 def causal_state(previous: dict, current: dict, previous_us: int, current_us: int) -> np.ndarray:
@@ -109,11 +111,82 @@ def extract_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float)
     return pairs, audit, summary
 
 
+def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float):
+    """Reuse every V1 state/target/filter, then require one more causal keyframe."""
+    base, audit, summary = extract_pairs(tables, scene_names, split, max_gap_s)
+    anns, samples = tables['sample_annotation'], tables['sample']
+    indices, contexts, histories, times, tokens = [], [], [], [], []
+    for i, token in enumerate(audit['previous_annotation_tokens']):
+        previous = anns[str(token)]
+        if not previous['prev']:
+            summary['missing_history_previous_annotation'] = summary.get('missing_history_previous_annotation', 0) + 1
+            continue
+        oldest = anns[previous['prev']]
+        current, future = (anns[str(audit[k][i])] for k in
+                           ('initial_annotation_tokens', 'target_annotation_tokens'))
+        chain = [oldest, previous, current, future]
+        sample_chain = [samples[a['sample_token']] for a in chain]
+        if (len({a['instance_token'] for a in chain}) != 1
+                or len({s['scene_token'] for s in sample_chain}) != 1
+                or any(a['next'] != b['token'] or b['prev'] != a['token']
+                       for a, b in zip(chain, chain[1:]))):
+            raise ValueError('Broken V2 instance/scene/annotation chain: ' + str(token))
+        if any(a['next'] != b['token'] or b['prev'] != a['token']
+               for a, b in zip(sample_chain, sample_chain[1:])):
+            summary['history_nonconsecutive_keyframes'] = summary.get('history_nonconsecutive_keyframes', 0) + 1
+            continue
+        timestamps = np.array([int(s['timestamp']) for s in sample_chain], dtype=np.int64)
+        gaps = np.diff(timestamps)
+        if np.any(gaps <= 0) or np.any(gaps > max_gap_s * 1e6):
+            summary['history_invalid_or_long_time_gap'] = summary.get('history_invalid_or_long_time_gap', 0) + 1
+            continue
+        try:
+            history = causal_state(oldest, previous, int(timestamps[0]), int(timestamps[1]))
+        except ValueError:
+            summary['history_invalid_geometry'] = summary.get('history_invalid_geometry', 0) + 1
+            continue
+        indices.append(i)
+        histories.append(history)
+        contexts.append([history[6], history[8], (int(timestamps[2])-int(timestamps[1])) * 1e-6])
+        times.append(timestamps[:2])
+        tokens.append(oldest['token'])
+    if not indices:
+        raise ValueError('No usable V2 Car history pairs for ' + split)
+    idx = np.array(indices)
+    pairs = MotionPairs(base.initial[idx], base.target[idx], base.timestamps_us[idx],
+                        base.query_timestamps_us[idx], base.scene_names[idx], split, HISTORY_SOURCE,
+                        np.array(contexts, dtype=np.float64), np.array(times, dtype=np.int64))
+    pairs.validate()
+    audit = {k: v[idx] for k, v in audit.items()}
+    audit.update(history_previous_annotation_tokens=np.array(tokens), history_state=np.stack(histories))
+    exclusions = {k: int(v) for k, v in summary.items() if k in (
+        'missing_previous_or_next_annotation', 'nonconsecutive_keyframes', 'invalid_or_long_time_gap',
+        'invalid_geometry', 'missing_history_previous_annotation', 'history_nonconsecutive_keyframes',
+        'history_invalid_or_long_time_gap', 'history_invalid_geometry')}
+    if summary['car_anchors_considered'] != len(indices) + sum(exclusions.values()):
+        raise RuntimeError('V2 extraction accounting mismatch')
+    dt = (pairs.query_timestamps_us-pairs.timestamps_us) * 1e-6
+    summary.update(pairs=len(indices), excluded_samples=sum(exclusions.values()), exclusion_reasons=exclusions,
+                   scenes_with_pairs=sorted(set(pairs.scene_names)), instances=len(set(audit['instance_tokens'])),
+                   delta_t_s_min=float(dt.min()), delta_t_s_max=float(dt.max()), delta_t_s_mean=float(dt.mean()),
+                   initial_speed_m_s_percentiles=np.percentile(pairs.initial[:, 6], [0, 50, 95, 100]).tolist(),
+                   history_distributions={name: dict(min=float(x.min()), mean=float(x.mean()),
+                       p50=float(np.median(x)), p95=float(np.percentile(x, 95)), max=float(x.max()))
+                       for name, x in zip(['speed_m_s', 'yaw_rate_rad_s', 'delta_t_s'], pairs.history_context.T)},
+                   time_order_violations=0, invalid_context_rows=0,
+                   input_policy='t_-2,t_-1,source only; future annotation used only for target')
+    return pairs, audit, summary
+
+
 def write_pairs(path: Path, pairs: MotionPairs, audit: dict) -> None:
+    if pairs.history_context is not None:
+        audit = dict(audit, history_context=pairs.history_context,
+                     history_state_timestamps_us=pairs.history_timestamps_us,
+                     history_layout=np.array(['speed', 'yaw_rate', 'delta_t_s']))
     np.savez_compressed(path, initial_state=pairs.initial, target_state=pairs.target,
                         state_timestamp_us=pairs.timestamps_us, query_timestamp_us=pairs.query_timestamps_us,
                         scene_names=pairs.scene_names, split=pairs.split, coordinate_frame='global',
-                        state_layout=np.array(STATE_LAYOUT), object_class='car', state_source=SOURCE,
+                        state_layout=np.array(STATE_LAYOUT), object_class='car', state_source=pairs.state_source,
                         dataset='nuscenes', version='v1.0-trainval',
                         source_kind='gt_causal_pretraining', **audit)
 
@@ -122,6 +195,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataroot', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--model', choices=['v1', 'v2'], default='v1', help='v2 requires four causal keyframes')
     parser.add_argument('--train-scenes', nargs='+', help='Default: all 700 official train scenes')
     parser.add_argument('--val-scenes', nargs='+', help='Default: all 150 official val scenes')
     parser.add_argument('--max-gap-s', type=float, default=1.0, help='Upper bound on each adjacent interval')
@@ -158,8 +232,12 @@ def main() -> None:
               'coordinate_frame': 'global', 'state_layout': STATE_LAYOUT,
               'max_gap_s': args.max_gap_s, 'history_keyframes': 2, 'prediction_keyframes': 1,
               'source_sha256': hashes, 'command': shlex.join([sys.executable] + sys.argv), 'splits': {}}
+    if args.model == 'v2':
+        report.update(model='v2', state_source=HISTORY_SOURCE, history_keyframes=3,
+                      full_official_splits=all(selected[s] == sorted(splits[s]) for s in ('train', 'val')))
     for split in ('train', 'val'):
-        pairs, audit, summary = extract_pairs(tables, selected[split], split, args.max_gap_s)
+        extract = extract_history_pairs if args.model == 'v2' else extract_pairs
+        pairs, audit, summary = extract(tables, selected[split], split, args.max_gap_s)
         path = args.output_dir / (split + '_pairs.npz')
         write_pairs(path, pairs, audit)
         summary['output_bytes'] = path.stat().st_size
