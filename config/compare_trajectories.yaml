@@ -1,0 +1,7 @@
+# Display style only. Any unregistered model/alias gets a stable automatic color.
+models:
+  physical_ctrv: {label: "Actual CTRV", color: [0.15, 0.5, 1.0], visible: true}
+  neural_ode_v1: {label: "Neural ODE V1", color: [0.7, 0.35, 1.0], visible: true}
+  neural_ode_v2: {label: "Neural ODE V2", color: [1.0, 0.5, 0.1], visible: true}
+  vanilla_ctrv: {label: "Vanilla CTRV", color: [1.0, 0.15, 0.15], visible: false}
+  physical_ctrv_ode: {label: "Physical CTRV ODE", color: [0.1, 0.85, 0.7], visible: false}
