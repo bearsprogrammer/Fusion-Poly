@@ -1,7 +1,9 @@
 """Small temporary saved exports: correspondence, geometry and invalid overlays."""
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 from nuscenes.utils.data_classes import Box
@@ -38,6 +40,34 @@ def fixture(directory, order=(0, 1, 2), modify=None):
 
 
 class PredictionViewerDataTests(unittest.TestCase):
+    def test_stationary_gt_skips_displacement_and_keeps_pose(self):
+        import open3d as o3d
+
+        viewer = MotionViewer.__new__(MotionViewer)
+        viewer.o3d = o3d
+        viewer.widget = SimpleNamespace(scene=Mock())
+        viewer.line_material = Mock()
+        viewer.dot = Mock()
+        viewer.add_boxes = Mock()
+        viewer.flags = {'boxes': True}
+        viewer.world_to_view = np.eye(4)
+        state = np.array([17., -10., -.6, 2., 4., 1.6, 0., 0., 0.])
+        viewer.draw_state_series('target_gt', np.array([1], dtype=np.int64),
+                                 state[None], [0., 1., 0.], state[:3])
+        self.assertEqual([call.args[0] for call in viewer.widget.scene.add_geometry.call_args_list],
+                         ['target_gt_heading_0'])
+        viewer.dot.assert_called_once()
+        viewer.add_boxes.assert_called_once()
+
+        # The same renderer path handles accumulated prediction edges. A valid
+        # edge must survive even when the first two nodes are coincident.
+        viewer.widget.scene.reset_mock()
+        viewer.add_segments('trail', [[17., -10., -.6], [17., -10., -.6], [18., -10., -.6]],
+                            [(0, 1), (1, 2)], [1., 0., 0.])
+        viewer.widget.scene.add_geometry.assert_called_once()
+        np.testing.assert_array_equal(np.asarray(viewer.widget.scene.add_geometry.call_args.args[1].lines),
+                                      [[1, 2]])
+
     def test_unregistered_model_color_and_global_error(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = fixture(Path(temporary)/'run')

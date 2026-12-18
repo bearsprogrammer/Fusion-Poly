@@ -637,3 +637,71 @@ git diff --check
 `Fusion_Poly_EXP/training/evaldata_verified_20261215/`에 smoke 산출물과 재현 검증을 보관한다.
 전체 validation은 실행하지 않았고 checkpoint/NPZ/model/Tracker/solver의 보존 해시를 확인했다.
 정적 타입 검사는 mypy/pyright 및 설정 부재로 미실행이다.
+
+## Task 3 · Neural ODE V2 tracking 검증
+
+`ctmot.training.tracking_validation`으로 Vanilla High, V1 T3, V2 T3 + V1 fallback 세 실행을 비교한다.
+Vanilla는 nominal 0.25초 High B0를 사용한다. V1/V2는 Car에만 CPU float64 per-track RKF45
+T3(`rtol=1e-4`, `atol=1e-6`, max step 0.05초)와 같은 variational Jacobian 정책을 적용한다.
+Keyframe은 3D detection 기준인 sample timestamp, mid는 가장 늦은 카메라 timestamp를 쓰며,
+직전 이벤트의 state 시각에서 현재 query까지 실제 Δt를 계산한다. 기존 V1과 같이 keyframe에서만
+`P⁻=F P Fᵀ+Q`를 적용하고 mid의 P는 유지한다. Q/R, correction, association, lifecycle은 기존 경로를 따른다.
+
+V2는 최초 3D 초기화와 실제 3D correction에서만 global posterior를 저장한다. 최근 연속 세 상태
+A, B, C가 주어지면 A→B의 XY 거리와 wrapped yaw 차이를 해당 구간의 Δt로 나눠 history 속력과
+회전율을 구한다. 현재 속력과 회전율은 V1과 동일한 필터 state에서 읽는다. 이 context는 C 이후
+다음 keyframe까지 고정한다. Keyframe에서 3D 매칭이 끊긴 사실을 확인한 뒤 history를 비우고,
+다시 세 상태를 모을 때까지 V1 T3를 호출한다. Solver 오류나 숫자 이상은 해당 scene 실패로 기록한다.
+
+**학습과 추적 입력 차이.** 학습에서는 GT에서 A→B의 속력과 회전율을 만들고 세 번째 특성은 B→C
+시간 간격을 사용했다. Task 3에서는 GT 대신 추적 posterior를 쓰며, 요청서에 따라 세 번째 특성도
+A→B 시간 간격을 사용한다. 따라서 V1과 V2의 성능 차이를 history feature만의 효과로 해석할 수 없다.
+
+저장소 루트의 conda `ctmot`에서 실행한다. 세 방법에 같은 worker 수를 사용한다. 아래는 전체 150 scene의
+사용자 실행용 명령이다. 공개할 ZIP에는 tracking 원본이나 로그를 넣지 않는다.
+
+```bash
+conda activate ctmot
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+(
+set -e -o pipefail
+run_dir=Fusion_Poly_EXP/evaldata/task3_v2_tracking_val
+mkdir -p "$run_dir/logs"
+
+python -u -m ctmot.training.tracking_validation --output-dir "$run_dir" preflight \
+  --dataroot ~/dataset/nuScenes/full_trainval \
+  --stage4-config ctmot/stage4/config.yaml \
+  --cache-dir ctmot/proto/outputs/stage4/inputs 2>&1 | tee -a "$run_dir/logs/preflight.log"
+
+for model in vanilla_high neural_ode_v1 neural_ode_v2; do
+  python -u -m ctmot.training.tracking_validation --output-dir "$run_dir" track \
+    --model "$model" --workers 6 2>&1 | tee -a "$run_dir/logs/track_$model.log"
+done
+
+for model in vanilla_high neural_ode_v1 neural_ode_v2; do
+  python -u -m ctmot.training.tracking_validation --output-dir "$run_dir" evaluate \
+    --model "$model" 2>&1 | tee -a "$run_dir/logs/evaluate_$model.log"
+done
+
+python -u -m ctmot.training.tracking_validation --output-dir "$run_dir" collect
+)
+```
+
+Preflight는 checkpoint SHA-256/epoch/class/입력 차원, 원본 High config와 검출 파일 해시, 공식 val의
+150 scene·6,019 keyframe과 High cache의 5,869 mid 개수를 확인한다. 추적 시 각 scene cache 내용을
+검증하고 세 모드가 동일한 key/mid 시각·순서를 소비했는지 비교한다. 검출이나 출력이 없는 keyframe도
+빈 배열로 저장한다. 공식 평가는 세 전체 tracking 실행이 검증된 후 시작하며, devkit
+`tracking_nips_2019`로 각 모델의 7개 클래스를 모두 계산한다. 다른 실행에서 클래스 지표를 가져오지 않는다.
+
+`runs/<model>/` 아래에 `scenes/`, `results.json`, `runtime.json`, `evaluation/`이 생긴다. 같은 명령을
+다시 실행하면 완료된 scene과 해당 실행에서 저장된 공식 class 결과를 사용한다. 코드를 바꾼 경우
+새 실행 디렉터리를 사용한다. `collect`는 미완료 결과에 사유를 남기며, 세 공식 평가가 검증된 경우에만
+`share/tracking_validation.zip`을 만든다. ZIP에는 `tracking_summary.csv`, `coverage.csv`, `manifest.json`과
+세 모델의 공식 metrics JSON 2개씩이 들어간다. Car 행과 전체 7개 클래스 행은 별도이며, threshold는
+클래스별 best-MOTA 값이다. Runtime/FPS는 전체 클래스의 이벤트 처리 시간 합계를 기준으로 하고,
+검출 캐시 로딩 및 입력 복사는 제외한다.
+
+소규모 실행에는 각 `track`에 `--scene scene-0099 --workers 1`을 추가하고 별도의 출력 폴더를 사용한다.
+2026-12-18 smoke에서 세 모드 모두 39 keyframe과 38 mid를 처리했다. 해당 scene에서 V1은 이전 T3
+출력과 일치했고 Vanilla는 원본의 ID를 재현했으며 최대 수치 차이는 약 4.18e-10이었다. V2 실행의
+Car 예측 3,105건 중 실제 V2 호출은 1,314건이었다. 전체 tracking 및 공식 평가는 사용자 실행 단계다.

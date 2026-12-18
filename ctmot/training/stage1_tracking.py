@@ -77,6 +77,9 @@ class LearnedTracker(tracker_module.Tracker):
                 is_key_frame=self.is_key_frame,matches=rows))
         return result
 
+    def predict_car(self, tid, state, stamp):
+        return self.adapter.predict(state, stamp, self.query_us, with_jacobian=True)
+
     def tras_predict(self):
         if self.original and not self.collect:
             return super().tras_predict()
@@ -94,7 +97,7 @@ class LearnedTracker(tracker_module.Tracker):
                     is_key_frame=self.is_key_frame,has_update=self.frame_id-1 in motion.frame_objects and
                     motion.frame_objects[self.frame_id-1].update_state is not None))
             if self.original:continue
-            info=self.adapter.predict(state,stamp,self.query_us,with_jacobian=True)
+            info=self.predict_car(tid,state,stamp)
             F=np.asarray(info['transition_jacobian']);mean=np.asarray(info['state'])
             pm=F@P@F.T+Q if self.is_key_frame else P.copy()
             if not np.isfinite(pm).all() or not np.isfinite(mean).all():raise RuntimeError('Nonfinite learned prediction')

@@ -42,7 +42,8 @@ def verify_noncar(baseline, candidate, samples):
 
 class ReusingEvaluator(official.TrackingEval):
     def evaluate(self):
-        original_data=json.loads((self.reference_eval/'metrics_details.json').read_text())
+        original_data=(json.loads((self.reference_eval/'metrics_details.json').read_text())
+                       if self.reuse_verified else {})
         data={};class_files=[]
         for name in self.cfg.class_names:
             destination=Path(self.output_dir)/('class_'+name+'.json')
@@ -56,7 +57,9 @@ class ReusingEvaluator(official.TrackingEval):
                     verbose=True,output_dir=self.output_dir,render_classes=[])
                 md=worker.accumulate()
             # Official serialized data contain NaNs by design. Preserve devkit format.
-            destination.write_text(json.dumps(md.serialize(),indent=2)+'\n');data[name]=md
+            temporary=destination.with_suffix('.tmp')
+            temporary.write_text(json.dumps(md.serialize(),indent=2)+'\n')
+            temporary.replace(destination);data[name]=md
             print('OFFICIAL CLASS SAVED',name,flush=True)
         def cached(*args,**kwargs):
             name=args[2] if len(args)>2 else kwargs['class_name']

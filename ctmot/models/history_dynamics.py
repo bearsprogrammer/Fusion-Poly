@@ -1,4 +1,4 @@
-"""V2 CTRV9 dynamics with one fixed, causal history state (training only)."""
+"""V2 CTRV9 dynamics with one fixed, causal history state."""
 import torch
 from torch import nn
 
@@ -9,7 +9,7 @@ class HistoryConditionedCTRVDynamics(nn.Module):
     State: global [x,y,z,w,l,h,speed,yaw,yaw_rate]. Context:
     [history_speed (m/s), history_yaw_rate (rad/s), history_delta_t (s)].
     Context is an explicit interval input, never a dynamic state or mutable model
-    attribute. No tracker/Jacobian interface is introduced by this module.
+    attribute. The state Jacobian treats this interval input as constant.
     """
     state_dim = 9
 
@@ -32,3 +32,21 @@ class HistoryConditionedCTRVDynamics(nn.Module):
         return torch.stack((speed * torch.cos(yaw), speed * torch.sin(yaw),
                             zero, zero, zero, zero, acceleration[..., 0],
                             omega, acceleration[..., 1]), dim=-1)
+
+    def state_jacobian(self, state, history_context):
+        """Analytic df/dx, holding all three history features fixed."""
+        if state.shape[-1] != 9 or history_context.shape != state.shape[:-1] + (3,):
+            raise ValueError('Expected CTRV9 state and matching (...,3) history context')
+        features = torch.cat((state[..., [6, 8]], history_context), dim=-1)
+        hidden = torch.tanh(self.hidden(features))
+        accel_jac = (self.output.weight * (1 - hidden.square()).unsqueeze(-2)) @ self.hidden.weight[:, :2]
+        speed, yaw = state[..., 6], state[..., 7]
+        jac = state.new_zeros(state.shape[:-1] + (9, 9))
+        jac[..., 0, 6] = torch.cos(yaw)
+        jac[..., 0, 7] = -speed * torch.sin(yaw)
+        jac[..., 1, 6] = torch.sin(yaw)
+        jac[..., 1, 7] = speed * torch.cos(yaw)
+        jac[..., 7, 8] = 1
+        jac[..., 6, 6], jac[..., 6, 8] = accel_jac[..., 0, 0], accel_jac[..., 0, 1]
+        jac[..., 8, 6], jac[..., 8, 8] = accel_jac[..., 1, 0], accel_jac[..., 1, 1]
+        return jac

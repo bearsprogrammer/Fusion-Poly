@@ -53,7 +53,8 @@ python -m ctmot.viz.compare_trajectories \
 
 ## 조작
 
-먼저 3D canvas를 클릭하면 키가 해당 canvas에 전달된다. 오른쪽 설정 패널은 스크롤할 수 있다.
+먼저 3D canvas를 클릭하면 키가 해당 canvas에 전달된다. 우측 상단에는 현재 target keyframe의
+`CAM_FRONT` RGB가 표시되고, 아래 설정 패널은 스크롤할 수 있다.
 
 | 키/조작 | 기능 |
 |---|---|
@@ -63,10 +64,11 @@ python -m ctmot.viz.compare_trajectories \
 | 1–9 | 화면 체크박스 순서의 모델 전체 궤적(노드·엣지) 표시 전환 |
 | Tab | 한 모델만 표시하며 다음 모델로 전환 |
 | A | 발견된 모델 모두 표시 (선택 모델 포함) |
-| G / H | 흰색 target GT / 실제 과거 GT 표시 전환 |
+| G / H | target GT / 실제 과거 GT 표시 전환 |
 | C | 하늘색 source 차량 GT 박스·중심점 표시 전환 (ego가 아님) |
 | B / E | GT·주변·현재 예측 박스 / target GT와 예측 노드 사이 오차 선분 전환 |
 | P / N | source 시점 LiDAR / source 시점 주변 GT 박스 전환 |
+| X / M | target의 ego XYZ 축 / `CAM_FRONT` RGB 표시 전환 |
 | V | BEV / 자유 3D 시점 전환 |
 | F | target GT 중심 확대 전환 (기본 반경 4m) |
 | R | target GT 중심에서 현재까지 누적된 궤적 전체가 보이도록 시점 초기화 |
@@ -92,6 +94,12 @@ Step 이동 시 target GT에 맞춰 카메라만 평행이동하며 기존 회�
 여기서 '첫 프레임'은 **선택 instance가 평가 NPZ에 처음 등장하는 source frame**이다.
 원본 scene 첫 ego pose를 원점으로 삼거나 매 step의 ego 상대좌표계로 바꾸는 방식은 아니다.
 축 방향은 nuScenes global과 같다. 주변 LiDAR는 현재 source 주변 반경으로 잘라 같은 고정 좌표계에 그린다.
+Ego 축과 전방 RGB는 모두 target keyframe에 연결된 `CAM_FRONT` 촬영 기록을 사용한다.
+Ego 축은 빨강 X(앞), 초록 Y(왼쪽), 파랑 Z(위)이고, 같은 고정 원점 좌표계로 변환해 그린다.
+영상 제목에는 target GT와 실제 카메라 촬영 시각 사이의 차이를 ms로 표시한다.
+전방 영상에는 현재 target GT 박스도 같은 초록색으로 표시한다. `G`와 `B`는 3D와 RGB의 박스에 함께 적용된다.
+카메라 촬영 시각의 ego pose와 카메라 보정값으로 target keyframe의 GT 큐브를 투영한다.
+두 시각 사이의 객체 운동 보정은 적용하지 않는다.
 휠을 앞으로 굴리면 확대, 뒤로 굴리면 축소한다. BEV는 orthographic frustum 크기를,
 3D는 GT와 카메라 사이 거리를 변경한다. 확대·축소가 좌표나 예측 오차를 변경하지 않는다.
 모델별 실제 사용 Δt, XY 오차, wrapped yaw 오차와 source speed/yaw rate를 패널/콘솔에 표시한다.
@@ -142,7 +150,8 @@ python -m ctmot.viz.compare_trajectories \
 
 복원 시 입력 NPZ 해시를 확인하고 다른 base 평가 폴더로의 교체는 거부한다.
 이전의 moving-source 원점 캡처는 카메라를 새 고정 좌표계로 변환해 물리적 시점을 유지한다.
-source 데이터 경로는 `--dataroot`로, NPZ-only 모드는 `--no-context`로 지정할 수 있다.
+nuScenes 데이터 경로는 `--dataroot`로 지정한다. `--no-context`는 NPZ만 사용하는 모드로,
+LiDAR·주변 GT·ego 축·전방 RGB를 숨긴다.
 Open3D 0.19/NVIDIA에서 Ortho의 `unlitLine`이 희미해지는 현상을 확인해 trajectory/일반선은
 BEV에서 native LineSet 재질, 3D에서 기존 line 재질을 사용한다. 박스 엣지는 위의 4픽셀 mesh를 사용한다.
 위치·box·오차 계산은 동일하다.

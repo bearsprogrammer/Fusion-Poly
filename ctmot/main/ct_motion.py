@@ -3,9 +3,12 @@
 For training, call dynamics + solver directly; predict() is inference-only.
 Only CTRV9 is supported. Covariance and FrameObject updates belong to caller.
 """
+from functools import partial
+
 import numpy as np
 import torch
 from ctmot.models import NeuralCTRVDynamics
+from ctmot.models.history_dynamics import HistoryConditionedCTRVDynamics
 from ctmot.solvers import RKF45
 
 
@@ -20,7 +23,7 @@ class CTMotionPrediction:
         self.jacobian_method = jacobian_method
 
     def predict(self, state, state_timestamp_us: int, query_timestamp_us: int,
-                with_jacobian=False) -> dict:
+                with_jacobian=False, *, history_context=None) -> dict:
         for value in (state_timestamp_us, query_timestamp_us):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
                 raise TypeError('Timestamp must be integer microseconds')
@@ -34,6 +37,18 @@ class CTMotionPrediction:
             raise ValueError('Box dimensions must be positive')
         dt = (tq_us - t0_us) * 1e-6
         param = next(self.dynamics.parameters())
+        rhs = self.dynamics
+        state_jacobian = getattr(self.dynamics, 'state_jacobian', None)
+        if isinstance(self.dynamics, HistoryConditionedCTRVDynamics):
+            context = torch.as_tensor(history_context, dtype=param.dtype, device=param.device) if history_context is not None else None
+            if (context is None or context.shape != (3,) or not torch.isfinite(context).all()
+                    or context[0] < 0 or context[2] <= 0):
+                raise ValueError('V2 requires finite history_context (speed, yaw_rate, positive dt)')
+            context = context.detach().clone()
+            rhs = partial(rhs, history_context=context)
+            state_jacobian = partial(state_jacobian, history_context=context)
+        elif history_context is not None:
+            raise ValueError('history_context is only supported by V2 dynamics')
         with torch.no_grad():
             x = torch.as_tensor(initial[:, 0].copy(), dtype=param.dtype, device=param.device)
             origin = x[:3].clone()
@@ -46,13 +61,12 @@ class CTMotionPrediction:
                 augmented_initial = torch.cat((local, torch.eye(9, dtype=x.dtype, device=x.device).flatten()))
                 def augmented_rhs(t, value):
                     state_value, transition = value[:9], value[9:].reshape(9, 9)
-                    return torch.cat((self.dynamics(t, state_value),
-                                      (self.dynamics.state_jacobian(state_value) @ transition).flatten()))
+                    return torch.cat((rhs(t, state_value), (state_jacobian(state_value) @ transition).flatten()))
                 augmented, stats = self.solver.integrate(augmented_rhs, augmented_initial, dt)
                 predicted = augmented[:9]
                 jacobian = augmented[9:].reshape(9, 9)
             else:
-                predicted, stats = self.solver.integrate(self.dynamics, local, dt)
+                predicted, stats = self.solver.integrate(rhs, local, dt)
             predicted = predicted.clone()
             predicted[:3] += origin
             if dt > 0:
@@ -80,7 +94,7 @@ class CTMotionPrediction:
                                                      device=param.device)
                     def flow(value):
                         local = torch.cat((torch.zeros_like(value[:3]), value[3:]))
-                        integrated, _ = self.solver.integrate(self.dynamics, local, dt)
+                        integrated, _ = self.solver.integrate(rhs, local, dt)
                         return torch.cat((integrated[:3]+value[:3], integrated[3:]))
                     jacobian = torch.autograd.functional.jacobian(flow, initial_tensor,
                                                                   vectorize=True)

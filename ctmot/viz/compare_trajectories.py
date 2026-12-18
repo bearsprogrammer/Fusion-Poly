@@ -8,6 +8,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import yaml
 from nuscenes import NuScenes
@@ -17,11 +18,13 @@ from pyquaternion import Quaternion
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.viz.prediction_data import Comparison, model_styles, digest
+from utils.viz import draw_segment, project_box_edges
 from utils.viz_3D import (SceneData, Viewer as ExistingViewer, gpu_diagnostics,
                           rigid_transform, transform_points)
 
 ROOT = Path(__file__).resolve().parents[2]
 BOX_EDGE_WIDTH_PX = 4.
+TARGET_GT_COLOR = (0., 1., 0.)
 
 
 def resolve(path):
@@ -38,6 +41,22 @@ def view_transform(source):
 def state_object(state):
     return dict(translation=np.asarray(state[:3]).tolist(), size=np.asarray(state[3:6]).tolist(),
                 rotation=Quaternion(axis=[0, 0, 1], radians=float(state[7])).elements.tolist())
+
+
+def overlay_target_gt(pixels, state, camera, ego, calibration):
+    """Draw the saved target pose from global coordinates onto the RGB preview."""
+    height, width = pixels.shape[:2]
+    scale = np.diag([width / camera['width'], height / camera['height'], 1.])
+    preview_calibration = dict(calibration, camera_intrinsic=scale @ calibration['camera_intrinsic'])
+    obj = state_object(state)
+    box = Box(obj['translation'], obj['size'], Quaternion(obj['rotation']))
+    segments = project_box_edges(box, ego, preview_calibration, width, height)
+    # Keep the cached raw RGB clean so GT can be toggled on the same camera frame.
+    image = pixels.copy()
+    color = tuple(round(channel * 255) for channel in TARGET_GT_COLOR)
+    for start, end in segments:
+        draw_segment(image, start, end, color, dashed=False)
+    return image
 
 
 def box_edge_ribbons(points, lines, colors, view, projection, viewport, width_px=BOX_EDGE_WIDTH_PX):
@@ -64,16 +83,34 @@ def box_edge_ribbons(points, lines, colors, view, projection, viewport, width_px
 
 
 class SourceContext(SceneData):
-    """Reuse source sensor/point loading, without the original result/detection loader."""
+    """Reuse nuScenes sensor loading without loading tracker results or detections."""
     def __init__(self, root):
         self.root = root
-        print('Loading nuScenes source context metadata...', flush=True)
+        print('Loading nuScenes sensor context metadata...', flush=True)
         self.nusc = NuScenes(version='v1.0-trainval', dataroot=str(root), verbose=False)
 
     @lru_cache(maxsize=8)
     def source(self, token):
         sample = self.nusc.get('sample', token)
         return sample, self.points_global(sample)
+
+    @lru_cache(maxsize=8)
+    def target_front(self, token):
+        sample = self.nusc.get('sample', token)
+        camera, ego, calibration = self.sensor_records(sample, 'CAM_FRONT')
+        if camera['sample_token'] != token or not camera['is_key_frame']:
+            raise ValueError('CAM_FRONT does not belong to the target keyframe')
+        return sample, camera, ego, calibration
+
+    @lru_cache(maxsize=8)
+    def front_rgb(self, filename):
+        bgr = cv2.imread(str(self.root / filename), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise OSError('Cannot read target CAM_FRONT image: '+filename)
+        height, width = bgr.shape[:2]
+        if width > 800:
+            bgr = cv2.resize(bgr, (800, round(height * 800 / width)), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     def neighbors(self, sample, instance, center, radius):
         result = []
@@ -173,18 +210,24 @@ class MotionViewer:
         self.diagnostics, self.restored = diagnostics, restored
         self.cfg = {'gui': {'line_width': 2.5}}
         self.flags = dict(gt=True, source=True, boxes=True, errors=False, points=not args.no_context,
-                          neighbors=not args.no_context, history=True)
+                          neighbors=not args.no_context, history=True,
+                          ego=not args.no_context, front_rgb=not args.no_context)
         self.visible = {name: value['visible'] for name, value in styles.items()}
         self.mode, self.focused = 'bev', False
         if restored:
             self.flags.update(restored['layers']); self.visible.update(restored['visible_models'])
             self.mode, self.focused = restored['view_mode'], restored['target_focus']
+        if args.no_context:
+            self.flags.update(ego=False, front_rgb=False)
         if args.models is not None:
             if not set(args.models).issubset(self.visible):
                 raise ValueError('Unknown --models alias. Available: '+', '.join(self.visible))
             self.visible = {name: name in args.models for name in self.visible}
         self.context = None
         self.context_error = ''
+        self.front_error = ''
+        self.front_image_key = None
+        self.front_aspect = 16 / 9
         self.labels, self.captures, self.tested_controls = [], [], []
         self.box_lines, self.box_camera_signature = {}, None
         self.capturing = False; self.camera_pending = True; self.last_action = time.monotonic()
@@ -202,6 +245,10 @@ class MotionViewer:
         self.widget.scene.set_background([.025, .035, .045, 1.])
         self.widget.set_view_controls(gui.SceneWidget.Controls.ROTATE_CAMERA)
         self.window.add_child(self.widget)
+        self.front_caption = gui.Label('')
+        self.front_image = gui.ImageWidget()
+        self.window.add_child(self.front_caption)
+        self.window.add_child(self.front_image)
         self.panel = gui.ScrollableVert(5, gui.Margins(10, 8, 10, 8)); self.window.add_child(self.panel)
         self.info = gui.Label(''); self.panel.add_child(self.info)
         self.panel.add_child(gui.Label('Fixed first-source origin | global axes (m)\nGT-follow camera | one-step prediction trails\nEdges: visual links, not open-loop rollout'))
@@ -231,10 +278,13 @@ class MotionViewer:
             label = gui.Label(''); label.text_color = gui.Color(*color)
             self.model_info[alias] = label; self.panel.add_child(label)
         self.flag_checks = {}
-        for label, name in [('Target GT (white) [G]', 'gt'), ('Source car GT (cyan) [C]', 'source'),
+        for label, name in [('Target ego axes [X]', 'ego'), ('Target CAM_FRONT RGB [M]', 'front_rgb'),
+                            ('Target GT [G]', 'gt'), ('Source car GT (cyan) [C]', 'source'),
                             ('Boxes: GT + current predictions [B]', 'boxes'), ('GT error segments (optional) [E]', 'errors'),
                             ('Source LiDAR [P]', 'points'), ('Source GT neighbors [N]', 'neighbors'), ('Past GT [H]', 'history')]:
             checkbox = gui.Checkbox(label); checkbox.checked = self.flags[name]
+            if name in ('ego', 'front_rgb'):
+                checkbox.enabled = not args.no_context
             checkbox.set_on_checked(lambda value, key=name: self.set_flag(key, value))
             self.flag_checks[name] = checkbox; self.panel.add_child(checkbox)
         self.panel.add_child(gui.Label('Left/Right: same instance | Up/Down: cases\n1-9: model trails | Tab: isolate next | A: all\nV: BEV/3D | F: target zoom | R: fit | S: save\nWheel: zoom about target GT | drag: orbit\nCyan = source car, not ego | no future nodes'))
@@ -257,19 +307,34 @@ class MotionViewer:
             self.widget.scene = None
         return True
 
-    def layout(self, _):
+    def layout(self, context):
         rect = self.window.content_rect; sidebar = min(420, rect.width//2)
         self.widget.frame = self.gui.Rect(rect.x, rect.y, rect.width-sidebar, rect.height)
-        self.panel.frame = self.gui.Rect(rect.get_right()-sidebar, rect.y, sidebar, rect.height)
+        right_x = rect.get_right()-sidebar
+        y = rect.y
+        inset = 10
+        preview_width = max(1, sidebar-2*inset)
+        if self.front_caption.visible:
+            caption_height = self.front_caption.calc_preferred_size(context, self.gui.Widget.Constraints()).height
+            self.front_caption.frame = self.gui.Rect(right_x+inset, y, preview_width, caption_height)
+            y += caption_height
+        if self.front_image.visible:
+            preview_height = min(round(preview_width/self.front_aspect), rect.height//2)
+            self.front_image.frame = self.gui.Rect(right_x+inset, y, preview_width, preview_height)
+            y += preview_height
+        self.panel.frame = self.gui.Rect(right_x, y, sidebar, max(0, rect.get_bottom()-y))
+
+    def sensor_context(self):
+        if self.context is None:
+            self.context = SourceContext(resolve(self.args.dataroot))
+        return self.context
 
     def load_context(self):
         if self.args.no_context or self.context_error:
             return None
         try:
-            if self.context is None:
-                self.context = SourceContext(resolve(self.args.dataroot))
             c = self.comparison.base.common
-            sample, points = self.context.source(str(c['source_sample_token'][self.row]))
+            sample, points = self.sensor_context().source(str(c['source_sample_token'][self.row]))
             scene = self.context.nusc.get('scene', sample['scene_token'])['name']
             if scene != c['scene_name'][self.row] or int(sample['timestamp']) != c['source_timestamp_us'][self.row]:
                 raise ValueError('Source sensor context scene/timestamp differs from saved prediction')
@@ -279,11 +344,67 @@ class MotionViewer:
             print('Source context unavailable: '+self.context_error, flush=True)
             return None
 
+    def draw_target_front(self, common, row):
+        self.front_error = ''
+        self.front_image.visible = False
+        self.front_caption.visible = self.flags['front_rgb'] and not self.args.no_context
+        if self.args.no_context or not (self.flags['ego'] or self.flags['front_rgb']):
+            return
+        try:
+            context = self.sensor_context()
+            sample, camera, ego, calibration = context.target_front(str(common['target_sample_token'][row]))
+            scene = context.nusc.get('scene', sample['scene_token'])['name']
+            target_us = int(common['target_timestamp_us'][row])
+            if scene != common['scene_name'][row] or int(sample['timestamp']) != target_us:
+                raise ValueError('Target sensor context scene/timestamp differs from saved prediction')
+        except (OSError, ValueError, KeyError) as error:
+            self.front_error = str(error)
+            self.front_caption.text = 'Target CAM_FRONT unavailable'
+            return
+
+        if self.flags['ego']:
+            # The ego pose belongs to the RGB capture, so both use the same time.
+            view_from_ego = self.world_to_view @ rigid_transform(ego)
+            axes = self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=3.)
+            material = self.rendering.MaterialRecord()
+            material.shader = 'defaultUnlit'
+            self.widget.scene.add_geometry('ego_axes', axes, material)
+            self.widget.scene.set_geometry_transform('ego_axes', view_from_ego)
+            self.bound_points.append(view_from_ego[:3, 3])
+
+        if self.flags['front_rgb']:
+            try:
+                show_box = self.flags['gt'] and self.flags['boxes']
+                image_key = (camera['token'], str(common['sample_id'][row]) if show_box else None)
+                if self.front_image_key != image_key:
+                    pixels = context.front_rgb(camera['filename'])
+                    if show_box:
+                        pixels = overlay_target_gt(pixels, common['gt_target_state'][row], camera, ego, calibration)
+                    self.front_image.update_image(self.o3d.geometry.Image(pixels))
+                    self.front_image.ui_image.scaling = self.gui.UIImage.Scaling.ASPECT
+                    self.front_aspect = pixels.shape[1] / pixels.shape[0]
+                    self.front_image_key = image_key
+            except (OSError, ValueError) as error:
+                self.front_error = str(error)
+                self.front_caption.text = 'Target CAM_FRONT image unavailable'
+                return
+            delta_ms = (int(camera['timestamp']) - target_us) / 1000
+            self.front_caption.text = f'Target CAM_FRONT | {delta_ms:+.1f} ms vs GT'
+            self.front_image.visible = True
+
     def add_segments(self, name, points, lines, color, width=2.):
         if not len(lines):
             return
-        geometry = self.o3d.geometry.LineSet(self.o3d.utility.Vector3dVector(np.asarray(points)),
-                                           self.o3d.utility.Vector2iVector(np.asarray(lines, dtype=np.int32)))
+        points = np.asarray(points, dtype=np.float64)
+        lines = np.asarray(lines, dtype=np.int32)
+        # Coincident endpoints produce an empty bounding box in Filament.
+        # Compare at the renderer's float32 precision to catch rounding collapses.
+        render_points = points.astype(np.float32)
+        lines = lines[np.any(render_points[lines[:, 0]] != render_points[lines[:, 1]], axis=1)]
+        if not len(lines):
+            return
+        geometry = self.o3d.geometry.LineSet(self.o3d.utility.Vector3dVector(points),
+                                           self.o3d.utility.Vector2iVector(lines))
         geometry.paint_uniform_color(color)
         self.widget.scene.add_geometry(name, geometry, self.line_material(width))
 
@@ -336,6 +457,7 @@ class MotionViewer:
             self.look_at_target(model[:3, 3]+target-previous_target, model[:3, 1])
         self.widget.center_of_rotation = target.astype(np.float32)
         self.bound_points = [source, target]
+        self.draw_target_front(c, row)
         context = self.load_context() if self.flags['points'] or self.flags['neighbors'] else None
         if context is not None:
             sample, points = context
@@ -355,10 +477,10 @@ class MotionViewer:
                                lambda _: [.35, .9, 1.], True, lambda _: '')
         if self.flags['gt']:
             self.draw_state_series('target_gt', np.array([c['target_timestamp_us'][row]], dtype=np.int64),
-                                   c['gt_target_state'][row:row+1], [1., 1., 1.], source)
+                                   c['gt_target_state'][row:row+1], TARGET_GT_COLOR, source)
             if self.flags['history']:
                 history = transform_points(c['history_state'][row:row+1, :3], self.world_to_view)[0]
-                self.dot('past_gt', history, [1., 1., 1.], .1)
+                self.dot('past_gt', history, [0., 1., 0.], .1)
                 self.add_segments('past_gt_segment', [history, source], [(0, 1)], [.7, .7, .7])
                 self.bound_points.append(history)
         for index, item in enumerate(self.predictions):
@@ -385,7 +507,7 @@ class MotionViewer:
             c['scene_name'][row], ordinal, len(positions), c['instance_token'][row], token[:33], token[33:],
             c['source_timestamp_us'][row], c['target_timestamp_us'][row], c['actual_prediction_delta_t_s'][row],
             c['source_state'][row, 6], c['source_state'][row, 8])
-        self.status.text = self.context_error[:150] if self.context_error else self.diagnostics['renderer']
+        self.status.text = (self.front_error or self.context_error or self.diagnostics['renderer'])[:150]
         if not self.camera_pending:
             self.refresh_box_edges()
         self.window.set_needs_layout(); self.widget.force_redraw(); self.window.post_redraw()
@@ -402,7 +524,7 @@ class MotionViewer:
             self.visible[alias] = value; self.draw()
 
     def set_flag(self, name, value):
-        if not self.capturing:
+        if not self.capturing and self.flag_checks[name].enabled:
             self.flags[name] = value; self.flag_checks[name].checked = value; self.draw()
 
     def step(self, delta):
@@ -513,7 +635,8 @@ class MotionViewer:
             index = (current[0]+1) % len(aliases) if len(current) == 1 else 0
             self.visible = {name: i == index for i, name in enumerate(aliases)}; self.draw()
         else:
-            toggles = {'G': 'gt', 'C': 'source', 'B': 'boxes', 'E': 'errors', 'P': 'points', 'N': 'neighbors', 'H': 'history'}
+            toggles = {'G': 'gt', 'C': 'source', 'B': 'boxes', 'E': 'errors', 'P': 'points', 'N': 'neighbors',
+                       'H': 'history', 'X': 'ego', 'M': 'front_rgb'}
             key = next((value for name, value in toggles.items() if event.key == getattr(gui.KeyName, name)), None)
             if key is None:
                 return gui.Widget.EventCallbackResult.IGNORED
@@ -721,7 +844,7 @@ def build_parser():
     parser.add_argument('--models', nargs='+', help='Initially visible model aliases')
     parser.add_argument('--dataroot', type=Path)
     parser.add_argument('--output-dir', type=Path, default=Path('Fusion_Poly_EXP/visualization/motion_prediction_compare'))
-    parser.add_argument('--no-context', action='store_true', help='NPZ-only, without source LiDAR/neighbors')
+    parser.add_argument('--no-context', action='store_true', help='NPZ only, with no nuScenes sensor context')
     parser.add_argument('--context-radius-m', type=float)
     parser.add_argument('--focus-radius-m', type=float)
     parser.add_argument('--width', type=int)
