@@ -43,6 +43,8 @@ python -m ctmot.viz.compare_trajectories \
 
 다른 V2 checkpoint의 평가 export가 준비되면 `--add-run v2_new NEW_EVAL_DIR neural_ode_v2`처럼
 경로와 별칭만 추가한다. `--add-run`은 여러 번 사용할 수 있다. 별칭은 기존 모델 이름을 포함해 중복할 수 없다.
+V2.1 평가 export의 모델 키는 `neural_ode_v2_1`이며, 한 export에서 V2와 함께 평가했다면
+`--models neural_ode_v2 neural_ode_v2_1`로 두 모델을 표시할 수 있다.
 새 모델은 `model_names`에서 자동 발견한다. 표시 설정은
 `config/compare_trajectories.yaml`의 `label/color/visible`만 사용한다. 미등록 키/alias에는 안정적인
 해시 기반 색과 이름을 부여하므로 viewer 코드 수정이 필요 없다.

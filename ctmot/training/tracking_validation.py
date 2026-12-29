@@ -25,7 +25,8 @@ from nuscenes.utils.splits import create_splits_scenes
 
 from ctmot.main.ct_motion import CTMotionPrediction
 from ctmot.models.dynamics import NeuralCTRVDynamics
-from ctmot.models.history_dynamics import HistoryConditionedCTRVDynamics
+from ctmot.models.history_dynamics import (FIRST_HEADING_VERSION, HistoryConditionedCTRVDynamics,
+                                          history_checkpoint_version)
 from ctmot.proto.validate_history import sha256 as digest
 from ctmot.solvers import RKF45
 from ctmot.stage4.common import input_provenance, load_config, load_pickle, sorted_output
@@ -39,6 +40,8 @@ EXP = ROOT / 'Fusion_Poly_EXP'
 PREDICTION_REF = EXP / 'evaldata/unified_motion_20261215/manifest.json'
 V1_REF = EXP / 'training/stage1_variational_20261212/full/manifest.json'
 MODELS = ('vanilla_high', 'neural_ode_v1', 'neural_ode_v2')
+V2_1_MODEL = 'neural_ode_v2_1'
+HISTORY_MODELS = ('neural_ode_v2', V2_1_MODEL)
 LEARNED = {
     'neural_ode_v1': (NeuralCTRVDynamics, 36, 2, EXP / 'training/neural_ode_v1_full/best_moving_xy.pt'),
     'neural_ode_v2': (HistoryConditionedCTRVDynamics, 29, 5, EXP / 'training/neural_ode_v2_full/best_moving_xy.pt'),
@@ -51,6 +54,7 @@ POLICY = {
     'vanilla_high': 'Original Fusion-Poly High B0. Nominal 0.25 s/event.',
     'neural_ode_v1': 'V1 T3 per track on Car. Actual dt and variational flow Jacobian.',
     'neural_ode_v2': 'V2 T3 per track on Car with V1 T3 fallback for insufficient history.',
+    V2_1_MODEL: 'V2.1 first-heading-trained weights, global tracker state, Car T3 per track with V1 T3 fallback.',
 }
 NUSC_VERSION = 'v1.0-trainval'
 EVAL_CONFIG = 'tracking_nips_2019'
@@ -98,20 +102,32 @@ def official_samples(dataroot):
     return result
 
 
-def load_model(name, expected_hash):
-    cls, epoch, inputs, path = LEARNED[name]
+def checkpoint_spec(name, v2_1_checkpoint=None):
+    if name in LEARNED:
+        return LEARNED[name]
+    if name == V2_1_MODEL and v2_1_checkpoint is not None:
+        return HistoryConditionedCTRVDynamics, None, 5, Path(v2_1_checkpoint)
+    raise ValueError(f'{name} requires preflight --v2-1-checkpoint')
+
+
+def load_model(name, expected_hash, v2_1_checkpoint=None):
+    cls, epoch, inputs, path = checkpoint_spec(name, v2_1_checkpoint)
     if digest(path) != expected_hash:
         raise ValueError(f'{name} checkpoint SHA-256 mismatch: {path}')
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
     weights = checkpoint['model_state_dict']
-    if (checkpoint['epoch'] != epoch or checkpoint['model_class'] != cls.__name__
+    if ((epoch is not None and checkpoint['epoch'] != epoch) or checkpoint['model_class'] != cls.__name__
             or weights['hidden.weight'].shape != (checkpoint['hidden_dim'], inputs)):
         raise ValueError(f'{name} checkpoint epoch, model class or input width mismatch')
+    if name in HISTORY_MODELS:
+        expected_version = FIRST_HEADING_VERSION if name == V2_1_MODEL else 'v2'
+        if history_checkpoint_version(checkpoint) != expected_version:
+            raise ValueError(f'Checkpoint version does not match {name}')
     if any(t.dtype != torch.float64 or not torch.isfinite(t).all() for t in weights.values()):
         raise ValueError(f'{name} checkpoint parameters must be finite float64')
     model = cls(hidden_dim=checkpoint['hidden_dim'])
     model.load_state_dict(weights, strict=True)
-    return model.eval().requires_grad_(False), checkpoint['config']['max_step_s']
+    return model.eval().requires_grad_(False), checkpoint['config']['max_step_s'], checkpoint['epoch']
 
 
 def source_hashes():
@@ -153,13 +169,20 @@ def preflight(args):
         if spec['model_class'] != cls.__name__ or spec['epoch'] != epoch:
             raise ValueError(f'Prediction manifest model/epoch mismatch for {name}')
         expected_hash = spec['checkpoint_sha256']
-        _, max_step = load_model(name, expected_hash)
+        _, max_step, _ = load_model(name, expected_hash)
         if name == 'neural_ode_v1' and (expected_hash, epoch) != (ref_v1['checkpoint_sha256'], ref_v1['checkpoint_epoch']):
             raise ValueError('V1 checkpoint differs from previous tracking')
         models[name] = dict(path=str(path), sha256=expected_hash, epoch=epoch,
                             model_class=cls.__name__, input_dim=inputs, training_max_step_s=max_step)
+    if args.v2_1_checkpoint is not None:
+        path = args.v2_1_checkpoint.resolve()
+        expected_hash = digest(path)
+        _, max_step, epoch = load_model(V2_1_MODEL, expected_hash, path)
+        models[V2_1_MODEL] = dict(path=str(path), sha256=expected_hash, epoch=epoch,
+                                 model_class=HistoryConditionedCTRVDynamics.__name__, input_dim=5,
+                                 model_version=FIRST_HEADING_VERSION, training_max_step_s=max_step)
     max_step = models['neural_ode_v1']['training_max_step_s']
-    if models['neural_ode_v2']['training_max_step_s'] != max_step:
+    if any(spec['training_max_step_s'] != max_step for spec in models.values()):
         raise ValueError('Checkpoint max step differs; review before comparing')
     record = dict(dataroot=str(root), cache_dir=str(cache), tracker_config=str(Path(cfg['tracker_config']).resolve()),
                   stage4_config_sha256=digest(args.stage4_config), cache_manifest_sha256=digest(cache / 'manifest.json'),
@@ -167,7 +190,8 @@ def preflight(args):
                     for file in ('scene.json', 'sample.json')}, scenes=samples, models=models,
                   solver=dict(method='RKF45', rtol=TOLERANCES['T3'][0], atol=TOLERANCES['T3'][1],
                               max_step_s=max_step, max_steps=RKF45().max_steps, jacobian='variational'),
-                  policies=POLICY, original_manifest_sha256=digest(V1_REF), prediction_manifest_sha256=digest(PREDICTION_REF),
+                  policies={name: POLICY[name] for name in comparison_models({'models': models})},
+                  original_manifest_sha256=digest(V1_REF), prediction_manifest_sha256=digest(PREDICTION_REF),
                   timing_policy='Cached sample / 3D detection timestamp for keyframes; max(camera timestamps) for mid',
                   covariance_policy='Same Stage 1 V1: key F P F.T + Q, mid P retained; original Q/R and updates',
                   history_policy='3 consecutive 3D keyframe posteriors A,B,C; XY speed, wrapped yaw-rate, dt_AB from A→B; fixed through mid; reset after known miss',
@@ -183,9 +207,13 @@ def preflight(args):
     print(f'PREFLIGHT PASS 150 scenes / 6019 keyframes / 5869 mid; {path}', flush=True)
 
 
-def get_preflight(output):
+def comparison_models(record):
+    return (*MODELS, V2_1_MODEL) if V2_1_MODEL in record['models'] else MODELS
+
+
+def get_preflight(output, *, check_current_sources=True):
     record = read_json(output / 'preflight.json')
-    if source_hashes() != record['source_sha256']:
+    if check_current_sources and source_hashes() != record['source_sha256']:
         raise ValueError('Source changed since preflight; use a fresh output directory')
     if digest(record['tracker_config']) != record['input_hashes']['tracker_config']:
         raise ValueError('Tracker config changed since preflight')
@@ -231,8 +259,12 @@ def check_cached_scene(cached, scene, expected):
 def init_worker(record, name, output):
     torch.set_num_threads(1)
     adapters = {}
-    for model_name in (() if name == 'vanilla_high' else MODELS[1:] if name == 'neural_ode_v2' else MODELS[1:2]):
-        model, _ = load_model(model_name, record['models'][model_name]['sha256'])
+    needed = ('neural_ode_v1', name) if name in HISTORY_MODELS else (name,) if name in LEARNED else ()
+    for model_name in needed:
+        spec = record['models'][model_name]
+        model, _, epoch = load_model(model_name, spec['sha256'], spec['path'])
+        if epoch != spec['epoch']:
+            raise ValueError(f'Checkpoint epoch differs from preflight: {model_name}')
         p = record['solver']
         solver = RKF45(p['rtol'], p['atol'], p['max_step_s'], p['max_steps'])
         adapters[model_name] = CTMotionPrediction(model, solver, 'variational')
@@ -241,7 +273,7 @@ def init_worker(record, name, output):
 
 def v2_counter_check(counters, name):
     for event in ('key', 'mid'):
-        if name == 'neural_ode_v2':
+        if name in HISTORY_MODELS:
             count = sum(counters[f'{key}_{event}'] for key in ('v2_calls', 'fallback_initial', 'fallback_after_miss'))
             if count != counters[f'{event}_predictions']:
                 raise ValueError(f'V2 {event} prediction accounting mismatch')
@@ -260,7 +292,7 @@ def scene_job(scene):
     config = yaml.safe_load(Path(record['tracker_config']).read_text())
     timing_path(output, scene)
     v1 = adapters.get('neural_ode_v1')
-    tracker = (HistoryTracker(config, v1, adapters[name]) if name == 'neural_ode_v2' else
+    tracker = (HistoryTracker(config, v1, adapters[name]) if name in HISTORY_MODELS else
                CountingTracker(config, v1, original=name == 'vanilla_high'))
     results, elapsed = {}, 0.
     for step in cached['steps']:
@@ -280,8 +312,8 @@ def scene_job(scene):
 
 def tracking_manifest(args, record, scenes):
     name = args.model
-    checkpoints = {k: record['models'][k] for k in MODELS[1:]
-                   if name == k or name == 'neural_ode_v2'}
+    checkpoints = {k: record['models'][k] for k in comparison_models(record)[1:]
+                   if name == k or (name in HISTORY_MODELS and k == 'neural_ode_v1')}
     return dict(model=name, policy=POLICY[name], code_commit=record['code_commit'],
                 preflight_sha256=digest(args.output_dir / 'preflight.json'), workers=args.workers,
                 scenes=scenes, command=shlex.join([sys.executable, '-m', __spec__.name, *sys.argv[1:]]),
@@ -336,6 +368,8 @@ def track(args):
     if not set(scenes) <= record['scenes'].keys():
         raise ValueError('Tracking accepts official val scenes only')
     name = args.model
+    if name not in comparison_models(record):
+        raise ValueError(f'{name} requires preflight --v2-1-checkpoint')
     run = args.output_dir / 'runs' / name
     (run / 'scenes').mkdir(parents=True, exist_ok=True)
     with (run / '.tracking.lock').open('a') as lock:
@@ -405,9 +439,9 @@ def verified_run(output, name, record, require_full=True):
     return run, manifest, status, runtime
 
 
-def shared_scope(runs):
-    if set(runs) != set(MODELS):
-        raise ValueError('All three full tracking runs are required')
+def shared_scope(runs, expected_models=MODELS):
+    if set(runs) != set(expected_models):
+        raise ValueError('Full tracking runs required for: '+', '.join(expected_models))
     base = runs['vanilla_high'][2]['schedules']
     for model, (_, _, status, _) in runs.items():
         if status['schedules'] != base:
@@ -438,8 +472,11 @@ def evaluate(args):
     from nuscenes.eval.common.config import config_factory
     from ctmot.training.stage1_evaluation import ReusingEvaluator
     record = get_preflight(args.output_dir)
-    runs = {name: verified_run(args.output_dir, name, record) for name in MODELS}
-    schedule_hash = shared_scope(runs)
+    models = comparison_models(record)
+    if args.model not in models:
+        raise ValueError(f'{args.model} requires preflight --v2-1-checkpoint')
+    runs = {name: verified_run(args.output_dir, name, record) for name in models}
+    schedule_hash = shared_scope(runs, models)
     run, _, status, _ = runs[args.model]
     path = run / 'evaluation'
     path.mkdir(exist_ok=True)
@@ -491,17 +528,19 @@ def missing_metric_rows(name, reason):
 
 def collect(args):
     from ctmot.training.extract_evaldata import CLASSES, tracking_rows
-    record = get_preflight(args.output_dir)
+    # Reuse archived results using their saved hashes and official evaluation proof.
+    record = get_preflight(args.output_dir, check_current_sources=False)
     output = args.output_dir / 'share'
     output.mkdir(exist_ok=True)
     reports, runs, coverage, summary = {}, {}, [], []
-    for name in MODELS:
+    models = comparison_models(record)
+    for name in models:
         try:
             runs[name] = verified_run(args.output_dir, name, record)
         except (OSError, ValueError, KeyError) as error:
             reports[name] = dict(status='not_available', reason=str(error))
     try:
-        schedule = shared_scope(runs)
+        schedule = shared_scope(runs, models)
     except ValueError as error:
         schedule = None
         comparison_reason = str(error)
@@ -509,7 +548,7 @@ def collect(args):
         comparison_reason = None
     machine_keys = ('host', 'cpu', 'logical_cpus', 'workers', 'runtime_scope', 'torch')
     comparable = bool(schedule) and len({tuple(run[1][k] for k in machine_keys) for run in runs.values()}) == 1
-    for name in MODELS:
+    for name in models:
         if name not in runs:
             reason = reports[name]['reason']
             coverage.append(dict(model=name, status='not_available', reason=reason, **dict.fromkeys(COVERAGE_FIELDS)))
@@ -523,7 +562,7 @@ def collect(args):
         counters = runtime['counters']
         coverage_row.update(car_predictions=counters['car_predictions'], car_key_predictions=counters['key_predictions'],
                             car_mid_predictions=counters['mid_predictions'])
-        if name == 'neural_ode_v2':
+        if name in HISTORY_MODELS:
             for event in ('key', 'mid'):
                 for key in ('v2_calls', 'fallback_initial', 'fallback_after_miss'):
                     coverage_row[f'{key}_{event}'] = counters[f'{key}_{event}']
@@ -594,12 +633,13 @@ def main():
     check.add_argument('--stage4-config', type=Path, default=ROOT / 'ctmot/stage4/config.yaml')
     check.add_argument('--cache-dir', type=Path, default=ROOT / 'ctmot/proto/outputs/stage4/inputs')
     check.add_argument('--dataroot', type=Path, default=Path.home() / 'dataset/nuScenes/full_trainval')
+    check.add_argument('--v2-1-checkpoint', type=Path, help='Include an explicit v2.1 checkpoint in the comparison')
     launch = commands.add_parser('track')
-    launch.add_argument('--model', choices=MODELS, required=True)
+    launch.add_argument('--model', choices=(*MODELS, V2_1_MODEL), required=True)
     launch.add_argument('--workers', type=int, default=6)
     launch.add_argument('--scene', help='Single official val scene for smoke tests')
     official = commands.add_parser('evaluate')
-    official.add_argument('--model', choices=MODELS, required=True)
+    official.add_argument('--model', choices=(*MODELS, V2_1_MODEL), required=True)
     commands.add_parser('collect')
     args = parser.parse_args()
     args.output_dir = args.output_dir.resolve()

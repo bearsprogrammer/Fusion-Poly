@@ -441,8 +441,14 @@ Gradient·짧은 학습·posterior replay·최종 공식 지표·수치 안정�
 
 ### Stage 2-B — V2 5D history-conditioned dynamics (2026-12-14)
 
-Phase A 구현이다. Tracker/association/lifecycle/covariance/Jacobian과 RKF45 solver는 변경하지 않는다.
-V1 모델·checkpoint·기존 NPZ도 보존한다. Full extraction/training은 아래 CLI로 사용자가 실행한다.
+| 버전 | 추출·학습 `--model` | 평가·추적 모델 키 | 학습 좌표계 |
+|---|---|---|---|
+| Neural ODE V2 | `v2` | `neural_ode_v2` | global 축, 적분 시작 위치만 평행이동 |
+| Neural ODE V2.1 | `v2.1` | `neural_ode_v2_1` | 첫 관측 `t_-2`의 객체 위치와 heading |
+
+기존 `nuscenes_gt_history_v2`, `neural_ode_v2_full` 및 epoch 29는 V2에 해당한다.
+새 V2.1 학습은 `nuscenes_gt_history_v2_1`, `neural_ode_v2_1_full`에 별도로 저장한다.
+데이터·학습 manifest와 checkpoint config에서 버전과 좌표계를 확인할 수 있다.
 
 - 모델: `ctmot/models/history_dynamics.py`의 `HistoryConditionedCTRVDynamics`.
   `Linear(5,32) → Tanh → Linear(32,2)`, float64, **258 parameters**.
@@ -460,6 +466,12 @@ V1 모델·checkpoint·기존 NPZ도 보존한다. Full extraction/training은 �
   `history_state_timestamps_us (N,2)` = `[t_-2,t_-1]`, `history_previous_annotation_tokens`.
   기존 `history_timestamp_us (N,2)`는 `[t_-1,source]`로 유지한다.
   기존 previous/initial/target annotation token과 합쳐 4개 annotation을 추적할 수 있다.
+- V2.1 학습은 각 입력 구간의 첫 관측 `t_-2`에서 해당 객체의 위치를 원점으로, bbox heading을
+  +X로 둔다. 추출 파일은 global 좌표와 `first_observed_pose (N,4)` = `[x,y,z,yaw]`를
+  보관한다. 학습과 검증에서는 source/target을 같은 로컬 좌표계로 변환한다. 과거 속력·yaw rate와
+  시간 간격은 이 변환에서도 값이 같다. X/Y별 오차는 전후/좌우 축 기준이고, 저장하는 예측
+  `final_predictions.npz`는 global로 역변환한다. 이 필드가 없는 이전 NPZ는 기존 평가 도구에서
+  읽을 수 있으며, 새 V2.1 학습용 데이터는 아래 추출 명령으로 생성한다.
 - `extraction.json`에 제외 수/사유, history 분포, 시간 순서 검사, 공식 scene 선택, 원본/NPZ 해시를 저장한다.
   V2 전체 쌍 수는 추가 history 조건 때문에 V1과 다르다. `--full-training`은 V2 추출 기록의
   공식 700/150 scene 요청·실제 쌍 수·NPZ 해시·max gap 1s를 검증한다. V1 count/T0 검증은 유지한다.
@@ -483,26 +495,29 @@ V1 모델·checkpoint·기존 NPZ도 보존한다. Full extraction/training은 �
 conda activate ctmot
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 
-# 1. 공식 Train/Val 전체 V2 데이터 추출 (scene/subset 옵션 없이 실행)
+# 1. 공식 Train/Val 전체 V2.1 데이터 추출
 python -u -m ctmot.training.extract_nuscenes \
-  --model v2 \
+  --model v2.1 \
   --dataroot "$HOME/dataset/nuScenes/full_trainval" \
-  --output-dir Fusion_Poly_EXP/training/nuscenes_gt_history_v2 \
-  2>&1 | tee /tmp/ctmot_v2_extract.log
+  --output-dir Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1 \
+  2>&1 | tee /tmp/ctmot_v2_1_extract.log
 
-# 2. V2 Full Training — V1은 frozen 비교에만 사용
+# 2. V2.1 Full Training
 python -u -m ctmot.training.train \
-  --model v2 --full-training \
-  --train-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2/train_pairs.npz \
-  --val-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2/val_pairs.npz \
+  --model v2.1 --full-training \
+  --train-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1/train_pairs.npz \
+  --val-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1/val_pairs.npz \
   --v1-checkpoint Fusion_Poly_EXP/training/neural_ode_v1_full/best_moving_xy.pt \
-  --output-dir Fusion_Poly_EXP/training/neural_ode_v2_full \
+  --output-dir Fusion_Poly_EXP/training/neural_ode_v2_1_full \
   --device cuda --epochs 80 --patience 10 \
   --batch-size 64 --lr 0.003 --hidden-dim 32 --seed 42 \
   --loss-scales 1 1 1 0.1 0.1 \
   --rtol 1e-5 --atol 1e-7 --max-step-s 0.05 \
-  2>&1 | tee /tmp/ctmot_v2_train.log
+  2>&1 | tee /tmp/ctmot_v2_1_train.log
 ```
+
+V2를 재학습할 때는 2번 명령의 `--model v2`와 기존 `nuscenes_gt_history_v2`의 NPZ를
+사용하고 새 출력 경로를 지정한다.
 
 Phase A sanity 데이터는 train scene-0525/0901, val scene-0105/0916에서 각각 4,568/3,344쌍을
 추출한 후 seed42/43으로 **1,024/512쌍**을 선택했다. 다수 정지 차량을 포함한 편의 subset이며
@@ -581,6 +596,17 @@ python -u -m ctmot.training.extract_evaldata \
 해당 name mapping을 manifest에 기록한다. 새 dynamics 구현이 생기면 `make_model()` factory에
 기존 adapter를 등록한 뒤 config의 kind를 추가한다. 미구현 CTRA를 임의로 생성하지 않는다.
 
+V2와 V2.1을 같은 행에서 비교할 때는 V2.1 검증 NPZ를 사용한다. V2.1은 첫 heading
+좌표계에서 적분하며, 두 모델의 예측은 모두 global CTRV9로 저장한다.
+
+```bash
+python -m ctmot.training.extract_evaldata \
+  --data Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1/val_pairs.npz \
+  --models neural_ode_v2 neural_ode_v2_1 \
+  --v2-1-checkpoint Fusion_Poly_EXP/training/neural_ode_v2_1_full/best_moving_xy.pt \
+  --output-dir Fusion_Poly_EXP/evaldata/v2_vs_v2_1
+```
+
 기본 산출물 7개:
 
 - `manifest.json`: 모델 class/epoch/checkpoint/hash, dataset/hash, T2/dtype/device/batch/count,
@@ -656,6 +682,11 @@ A, B, C가 주어지면 A→B의 XY 거리와 wrapped yaw 차이를 해당 구�
 **학습과 추적 입력 차이.** 학습에서는 GT에서 A→B의 속력과 회전율을 만들고 세 번째 특성은 B→C
 시간 간격을 사용했다. Task 3에서는 GT 대신 추적 posterior를 쓰며, 요청서에 따라 세 번째 특성도
 A→B 시간 간격을 사용한다. 따라서 V1과 V2의 성능 차이를 history feature만의 효과로 해석할 수 없다.
+
+V2.1을 포함하려면 새 `run_dir`를 사용하고 preflight에
+`--v2-1-checkpoint Fusion_Poly_EXP/training/neural_ode_v2_1_full/best_moving_xy.pt`를 넘긴 뒤
+아래 두 루프에 `neural_ode_v2_1`을 추가한다. V2.1은 첫 heading 좌표계에서 학습한 가중치를
+기존 global tracker state 경로에서 사용한다. 버전별 checkpoint와 해시는 각 실행 manifest에 남는다.
 
 저장소 루트의 conda `ctmot`에서 실행한다. 세 방법에 같은 worker 수를 사용한다. 아래는 전체 150 scene의
 사용자 실행용 명령이다. 공개할 ZIP에는 tracking 원본이나 로그를 넣지 않는다.

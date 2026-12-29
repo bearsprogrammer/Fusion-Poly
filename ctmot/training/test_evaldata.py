@@ -171,6 +171,18 @@ class EvalDataTests(unittest.TestCase):
             torch.save(dict(model_class='NeuralCTRVDynamics', model_state_dict={}, hidden_dim=32), checkpoint)
             with self.assertRaisesRegex(ValueError, 'model class'):
                 make_model(dict(kind='neural_ode_v2', checkpoint=str(checkpoint)), torch.device('cpu'))
+            for version, frame, kind, wrong in (
+                    ('v2', 'global', 'neural_ode_v2', 'neural_ode_v2_1'),
+                    ('v2.1', 'first_observed_heading', 'neural_ode_v2_1', 'neural_ode_v2')):
+                checkpoint = root / (version+'.pt')
+                torch.save(dict(model_class='HistoryConditionedCTRVDynamics',
+                                model_state_dict=HistoryConditionedCTRVDynamics().state_dict(),
+                                hidden_dim=32, epoch=1, config=dict(model_version=version,
+                                training_coordinate_frame=frame)), checkpoint)
+                _, info = make_model(dict(kind=kind, checkpoint=str(checkpoint)), torch.device('cpu'))
+                self.assertEqual(info['model_version'], version)
+                with self.assertRaisesRegex(ValueError, 'Checkpoint version'):
+                    make_model(dict(kind=wrong, checkpoint=str(checkpoint)), torch.device('cpu'))
 
 
 if __name__ == '__main__':

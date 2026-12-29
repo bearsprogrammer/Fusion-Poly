@@ -17,6 +17,7 @@ from nuscenes.utils.splits import create_splits_scenes
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.training.train import MotionPairs, STATE_LAYOUT
+from ctmot.models.history_dynamics import FIRST_HEADING_FRAME, FIRST_HEADING_VERSION, HISTORY_MODEL_VERSIONS
 
 
 SOURCE = ('GT causal pretraining, NOT tracker posterior; global current annotation xyz/wlh/yaw; '
@@ -111,11 +112,13 @@ def extract_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float)
     return pairs, audit, summary
 
 
-def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float):
+def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s: float, *,
+                          model_version: str = 'v2'):
     """Reuse every V1 state/target/filter, then require one more causal keyframe."""
     base, audit, summary = extract_pairs(tables, scene_names, split, max_gap_s)
     anns, samples = tables['sample_annotation'], tables['sample']
     indices, contexts, histories, times, tokens = [], [], [], [], []
+    first_poses = []
     for i, token in enumerate(audit['previous_annotation_tokens']):
         previous = anns[str(token)]
         if not previous['prev']:
@@ -142,6 +145,11 @@ def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s
             continue
         try:
             history = causal_state(oldest, previous, int(timestamps[0]), int(timestamps[1]))
+            if model_version == FIRST_HEADING_VERSION:
+                first_pose = np.r_[oldest['translation'], quaternion_yaw(Quaternion(oldest['rotation']))]
+                if first_pose.shape != (4,) or not np.isfinite(first_pose).all():
+                    raise ValueError('Invalid first history pose')
+                first_poses.append(first_pose)
         except ValueError:
             summary['history_invalid_geometry'] = summary.get('history_invalid_geometry', 0) + 1
             continue
@@ -155,7 +163,9 @@ def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s
     idx = np.array(indices)
     pairs = MotionPairs(base.initial[idx], base.target[idx], base.timestamps_us[idx],
                         base.query_timestamps_us[idx], base.scene_names[idx], split, HISTORY_SOURCE,
-                        np.array(contexts, dtype=np.float64), np.array(times, dtype=np.int64))
+                        history_context=np.array(contexts, dtype=np.float64),
+                        history_timestamps_us=np.array(times, dtype=np.int64),
+                        first_observed_pose=np.stack(first_poses) if first_poses else None)
     pairs.validate()
     audit = {k: v[idx] for k, v in audit.items()}
     audit.update(history_previous_annotation_tokens=np.array(tokens), history_state=np.stack(histories))
@@ -179,15 +189,20 @@ def extract_history_pairs(tables: dict, scene_names: list, split: str, max_gap_s
 
 
 def write_pairs(path: Path, pairs: MotionPairs, audit: dict) -> None:
+    model_version = 'v1'
     if pairs.history_context is not None:
+        model_version = 'v2'
         audit = dict(audit, history_context=pairs.history_context,
                      history_state_timestamps_us=pairs.history_timestamps_us,
                      history_layout=np.array(['speed', 'yaw_rate', 'delta_t_s']))
+    if pairs.first_observed_pose is not None:
+        model_version = FIRST_HEADING_VERSION
+        audit = dict(audit, first_observed_pose=pairs.first_observed_pose)
     np.savez_compressed(path, initial_state=pairs.initial, target_state=pairs.target,
                         state_timestamp_us=pairs.timestamps_us, query_timestamp_us=pairs.query_timestamps_us,
                         scene_names=pairs.scene_names, split=pairs.split, coordinate_frame='global',
                         state_layout=np.array(STATE_LAYOUT), object_class='car', state_source=pairs.state_source,
-                        dataset='nuscenes', version='v1.0-trainval',
+                        dataset='nuscenes', version='v1.0-trainval', model_version=model_version,
                         source_kind='gt_causal_pretraining', **audit)
 
 
@@ -195,7 +210,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataroot', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--model', choices=['v1', 'v2'], default='v1', help='v2 requires four causal keyframes')
+    parser.add_argument('--model', choices=['v1', *HISTORY_MODEL_VERSIONS], default='v1',
+                        help='v2 uses global axes; v2.1 records the first observed heading for training')
     parser.add_argument('--train-scenes', nargs='+', help='Default: all 700 official train scenes')
     parser.add_argument('--val-scenes', nargs='+', help='Default: all 150 official val scenes')
     parser.add_argument('--max-gap-s', type=float, default=1.0, help='Upper bound on each adjacent interval')
@@ -229,15 +245,20 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     report = {'dataset': 'nuscenes', 'version': 'v1.0-trainval', 'source_kind': 'gt_causal_pretraining',
               'dataroot': str(args.dataroot.resolve()), 'state_source': SOURCE,
-              'coordinate_frame': 'global', 'state_layout': STATE_LAYOUT,
+              'coordinate_frame': 'global', 'state_layout': STATE_LAYOUT, 'model': args.model,
+              'training_coordinate_frame': FIRST_HEADING_FRAME if args.model == FIRST_HEADING_VERSION else 'global',
               'max_gap_s': args.max_gap_s, 'history_keyframes': 2, 'prediction_keyframes': 1,
               'source_sha256': hashes, 'command': shlex.join([sys.executable] + sys.argv), 'splits': {}}
-    if args.model == 'v2':
-        report.update(model='v2', state_source=HISTORY_SOURCE, history_keyframes=3,
+    uses_history = args.model in HISTORY_MODEL_VERSIONS
+    if uses_history:
+        report.update(state_source=HISTORY_SOURCE, history_keyframes=3,
                       full_official_splits=all(selected[s] == sorted(splits[s]) for s in ('train', 'val')))
     for split in ('train', 'val'):
-        extract = extract_history_pairs if args.model == 'v2' else extract_pairs
-        pairs, audit, summary = extract(tables, selected[split], split, args.max_gap_s)
+        if uses_history:
+            pairs, audit, summary = extract_history_pairs(
+                tables, selected[split], split, args.max_gap_s, model_version=args.model)
+        else:
+            pairs, audit, summary = extract_pairs(tables, selected[split], split, args.max_gap_s)
         path = args.output_dir / (split + '_pairs.npz')
         write_pairs(path, pairs, audit)
         summary['output_bytes'] = path.stat().st_size

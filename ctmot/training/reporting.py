@@ -284,7 +284,8 @@ def plot_comparison(output, metrics, summary):
 
 def write_v2_readme(output, config, report, metrics):
     """Run-specific, same-row comparison; full results are analyzed after user training."""
-    lines = ['# Neural ODE V2 — GT history 학습', '',
+    lines = [f'# Neural ODE {config["model_version"]} — GT history 학습', '',
+             f'- 학습 좌표계 `{config["training_coordinate_frame"]}`. 저장한 예측 좌표계 `global`.',
              '- 학습/검증 쌍: {}/{}. CUDA={}, float64, seed={}.'.format(
                  config['train_count'], config['val_count'], config['device'], config['seed']),
              '- 모델: Linear(5,32) → Tanh → Linear(32,2), 258 parameters, fresh zero-residual 초기화.',
@@ -311,7 +312,9 @@ def write_v2_readme(output, config, report, metrics):
               '- 모든 비교는 동일한 V2 history-valid 행, source/target, actual prediction Δt를 사용한다.',
               '- 기존 V1은 다른 데이터 범위와 tolerance로 학습되었으므로 architecture-only ablation이 아니다.',
               '- Positive XY speed와 구간 평균 backward-difference 라벨을 재사용한다. 순간 속도/가속도 정답이 아니다.',
-              '- Global 위치는 적분 전 평행이동으로 local화하고 적분 후 복원한다. 회전 및 좌표축 변경은 없다.',
+              ('- 첫 관측 위치와 heading으로 학습·검증의 고정 좌표계를 정의한다.'
+               if config['training_coordinate_frame'] == 'first_observed_heading' else
+               '- Global 축을 유지하고 적분 시 source 위치를 원점으로 옮긴다.'),
               '- Tracker/association/covariance/Jacobian은 변경하거나 이 모델에 연결하지 않았다.',
               '- config.json: 실행 조건·명령·원본 NPZ/V1 checkpoint 해시·subset 원본 행.',
               '- epochs.csv/metrics.json: RMSE, state loss, NFE mean/P95/max, steps, gradient norm, epoch time.',

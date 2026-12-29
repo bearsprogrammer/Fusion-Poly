@@ -12,6 +12,10 @@ models:
 - name: neural_ode_v2
   kind: neural_ode_v2
   checkpoint: Fusion_Poly_EXP/training/neural_ode_v2_full/best_moving_xy.pt
+- name: neural_ode_v2_1
+  kind: neural_ode_v2_1
+  checkpoint: null
+  enabled_by_default: false
 motion_groups:
   speed_edges_m_s:
   - 0
@@ -62,5 +66,11 @@ tracking_sources:
     T2.
 - name: v2_tracking
   model_family: neural_ode_v2
-  evaluation_dir: null
-  conditions: V2 is not connected to tracking; no official tracking artifacts available.
+  evaluation_dir: Fusion_Poly_EXP/evaldata/task3_v2_tracking_val/runs/neural_ode_v2/evaluation
+  runtime: Fusion_Poly_EXP/evaldata/task3_v2_tracking_val/runs/neural_ode_v2/runtime.json
+  conditions: V2 global-axis training, Car T3 per track with V1 T3 fallback.
+- name: v2_1_tracking
+  model_family: neural_ode_v2_1
+  evaluation_dir: Fusion_Poly_EXP/evaldata/task3_v2_1_tracking_val/runs/neural_ode_v2_1/evaluation
+  runtime: Fusion_Poly_EXP/evaldata/task3_v2_1_tracking_val/runs/neural_ode_v2_1/runtime.json
+  conditions: V2.1 first-heading training, global tracker state, Car T3 per track with V1 T3 fallback.

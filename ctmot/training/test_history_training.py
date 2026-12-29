@@ -15,7 +15,7 @@ from ctmot.models.history_dynamics import HistoryConditionedCTRVDynamics
 from ctmot.solvers import RKF45
 from ctmot.training.extract_nuscenes import extract_pairs, extract_history_pairs, write_pairs
 from ctmot.training.train import (load_pairs, predict_batch, run_epoch, subset_pairs,
-                                 toy_pairs, validate_v2_full_data)
+                                 toy_pairs, transform_ctrv9, validate_v2_full_data)
 
 
 def annotation_fixture(split='train'):
@@ -47,6 +47,20 @@ class HistoryDynamicsTests(unittest.TestCase):
         self.dt = torch.tensor([.3, .4, .6, .55], dtype=torch.float64)
         self.context = torch.tensor([[1., .1, .5], [2., -.1, .45], [3., .2, .6], [4., 0., .4]])
         self.context = self.context.to(torch.float64)
+
+    def test_first_heading_axes_and_inverse(self):
+        first = torch.tensor([[10., 20., 3., np.pi/2],
+                              [10., 20., 3., 3*np.pi/4]], dtype=torch.float64)
+        states = torch.tensor([[9., 22., 4., 2., 4., 1.5, 6., np.pi/2, .15],
+                               [10., 20., 3., 2., 4., 1.5, 0., -3*np.pi/4, -.2]],
+                              dtype=torch.float64)
+        expected = states.clone()
+        expected[:, :3] = torch.tensor([[2., 1., 1.], [0., 0., 0.]])
+        expected[:, 7] = torch.tensor([0., np.pi/2], dtype=torch.float64)
+        local = transform_ctrv9(states, first)
+        torch.testing.assert_close(local, expected, rtol=0, atol=1e-14)
+        torch.testing.assert_close(transform_ctrv9(local, first, to_global=True),
+                                   states, rtol=0, atol=1e-14)
 
     def test_architecture_initialization_and_analytic_ctrv(self):
         self.assertEqual(sum(p.numel() for p in self.model.parameters()), 258)
@@ -111,7 +125,11 @@ class HistoryDatasetTests(unittest.TestCase):
     def test_four_keyframes_actual_time_wrap_and_v1_target_consistency(self):
         tables, scenes = annotation_fixture()
         v1, _, _ = extract_pairs(tables, scenes, 'train', 1.)
-        pairs, audit, report = extract_history_pairs(tables, scenes, 'train', 1.)
+        pairs, audit, report = extract_history_pairs(tables, scenes, 'train', 1., model_version='v2.1')
+        global_pairs, _, _ = extract_history_pairs(tables, scenes, 'train', 1.)
+        self.assertIsNone(global_pairs.first_observed_pose)
+        np.testing.assert_array_equal(global_pairs.initial, pairs.initial)
+        np.testing.assert_array_equal(global_pairs.target, pairs.target)
         self.assertEqual(len(pairs.initial), 3)
         self.assertEqual(report['car_anchors_considered'], report['pairs']+report['excluded_samples'])
         np.testing.assert_array_equal(pairs.initial, v1.initial[1:])
@@ -121,12 +139,15 @@ class HistoryDatasetTests(unittest.TestCase):
         self.assertAlmostEqual(pairs.history_context[0, 2], .55)
         self.assertAlmostEqual((pairs.query_timestamps_us[0]-pairs.timestamps_us[0])*1e-6, .3)
         self.assertEqual(audit['history_previous_annotation_tokens'][0], 'a0')
+        np.testing.assert_allclose(pairs.first_observed_pose[0], [0., 0., .5, 3.1])
+        np.testing.assert_allclose(pairs.first_observed_pose[1], [1., 1., .5, -3.12])
         # Alter ONLY last future target. No source/context row can depend on it.
         changed = copy.deepcopy(tables)
         changed['sample_annotation']['a5']['translation'][0] += 10
-        modified, _, _ = extract_history_pairs(changed, scenes, 'train', 1.)
+        modified, _, _ = extract_history_pairs(changed, scenes, 'train', 1., model_version='v2.1')
         np.testing.assert_array_equal(pairs.initial, modified.initial)
         np.testing.assert_array_equal(pairs.history_context, modified.history_context)
+        np.testing.assert_array_equal(pairs.first_observed_pose, modified.first_observed_pose)
         self.assertFalse(np.array_equal(pairs.target, modified.target))
         broken = copy.deepcopy(tables)
         broken['instance']['other'] = dict(category_token='category')
@@ -136,20 +157,53 @@ class HistoryDatasetTests(unittest.TestCase):
 
     def test_npz_contract_subset_leakage_and_timestamp_guard(self):
         tables, scenes = annotation_fixture()
-        pairs, audit, _ = extract_history_pairs(tables, scenes, 'train', 1.)
+        pairs, audit, _ = extract_history_pairs(tables, scenes, 'train', 1., model_version='v2.1')
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)/'train_pairs.npz'
             write_pairs(path, pairs, audit)
+            with np.load(path) as archive:
+                self.assertEqual(archive['model_version'].item(), 'v2.1')
             loaded = load_pairs(path, 'train')
             np.testing.assert_array_equal(loaded.history_context, pairs.history_context)
+            np.testing.assert_array_equal(loaded.first_observed_pose, pairs.first_observed_pose)
             subset, idx = subset_pairs(loaded, 2, 42)
             subset.validate()
             np.testing.assert_array_equal(subset.history_context, pairs.history_context[idx])
+            np.testing.assert_array_equal(subset.first_observed_pose, pairs.first_observed_pose[idx])
             with self.assertRaisesRegex(ValueError, 'outside the official'):
                 load_pairs(path, 'val')
             loaded.history_context[0, 2] = .3  # Incorrectly using prediction horizon.
             with self.assertRaisesRegex(ValueError, 'History delta_t'):
                 loaded.validate()
+
+    def test_train_and_validation_use_first_heading_frame(self):
+        tables, scenes = annotation_fixture()
+        pairs, _, _ = extract_history_pairs(tables, scenes, 'train', 1., model_version='v2.1')
+        model = HistoryConditionedCTRVDynamics()
+        solver = RKF45(1e-5, 1e-7)
+        scales = torch.tensor([1., 1., 1., .1, .1], dtype=torch.float64)
+        global_metrics, expected = run_epoch(model, solver, pairs, 3, scales, collect_predictions=True)
+        seen = []
+        hook = model.register_forward_pre_hook(lambda module, args: seen.append(args[1].detach().clone()))
+        local_metrics, actual = run_epoch(model, solver, pairs, 3, scales, collect_predictions=True,
+                                          first_heading_frame=True)
+        hook.remove()
+        # In the first row A=(0,0) at heading 3.1, while source C=(4,2).
+        c, s = np.cos(3.1), np.sin(3.1)
+        torch.testing.assert_close(seen[0][0, [0, 1, 7]],
+                                   torch.tensor([4*c + 2*s, -4*s + 2*c, 2*np.pi - 6.1]),
+                                   rtol=0, atol=1e-12)
+        np.testing.assert_allclose(actual[:, :7], expected[:, :7], rtol=0, atol=1e-7)
+        np.testing.assert_allclose(np.cos(actual[:, 7]), np.cos(expected[:, 7]), rtol=0, atol=1e-7)
+        np.testing.assert_allclose(np.sin(actual[:, 7]), np.sin(expected[:, 7]), rtol=0, atol=1e-7)
+        self.assertAlmostEqual(local_metrics['loss'], global_metrics['loss'], places=7)
+        optimizer = torch.optim.Adam(model.parameters(), lr=.003)
+        original = model.output.weight.detach().clone()
+        run_epoch(model, solver, pairs, 3, scales, optimizer, first_heading_frame=True)
+        self.assertFalse(torch.equal(original, model.output.weight))
+        pairs.first_observed_pose = None
+        with self.assertRaisesRegex(ValueError, 'requires first_observed_pose'):
+            run_epoch(model, solver, pairs, 3, scales, first_heading_frame=True)
 
     def test_full_protocol_uses_manifest_and_rejects_subsets(self):
         tables, scenes = annotation_fixture()
@@ -165,6 +219,8 @@ class HistoryDatasetTests(unittest.TestCase):
             manifest.write_text(json.dumps(report))
             # One split for this small fixture; production main always verifies both.
             validate_v2_full_data([path], [pairs])
+            with self.assertRaisesRegex(ValueError, 'hash-matched v2.1'):
+                validate_v2_full_data([path], [pairs], 'v2.1')
             report['full_official_splits'] = False; manifest.write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, 'complete official'):
                 validate_v2_full_data([path], [pairs])

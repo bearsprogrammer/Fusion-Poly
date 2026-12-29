@@ -22,7 +22,8 @@ import torch
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.models import NeuralCTRVDynamics
-from ctmot.models.history_dynamics import HistoryConditionedCTRVDynamics
+from ctmot.models.history_dynamics import (FIRST_HEADING_FRAME, FIRST_HEADING_VERSION,
+                                          HISTORY_MODEL_VERSIONS, HistoryConditionedCTRVDynamics)
 from ctmot.solvers import RKF45
 from ctmot.training.reporting import (Diagnostics, EarlyStopping, epoch_csv_rows,
                                      write_json, write_csv, plot_curves, final_comparison)
@@ -43,6 +44,7 @@ class MotionPairs:
     state_source: str
     history_context: Optional[np.ndarray] = None
     history_timestamps_us: Optional[np.ndarray] = None
+    first_observed_pose: Optional[np.ndarray] = None
 
     def validate(self) -> None:
         n = len(self.initial)
@@ -74,6 +76,10 @@ class MotionPairs:
             expected = (self.timestamps_us - times[:, 1]) * 1e-6
             if not np.allclose(context[:, 2], expected, rtol=0, atol=1e-12):
                 raise ValueError('History delta_t must match source - history timestamp in seconds')
+        if self.first_observed_pose is not None:
+            if (self.history_context is None or self.first_observed_pose.shape != (n, 4)
+                    or not np.isfinite(self.first_observed_pose).all()):
+                raise ValueError('Expected one finite first history pose [x, y, z, yaw] per pair')
 
 
 def load_pairs(path: Path, split: str) -> MotionPairs:
@@ -108,6 +114,13 @@ def load_pairs(path: Path, split: str) -> MotionPairs:
                 raise ValueError('Invalid history state audit')
             if not np.array_equal(history_state[:, [6, 8]], pairs.history_context[:, :2]):
                 raise ValueError('History features must match the causal history state')
+        if 'first_observed_pose' in data:
+            pairs.first_observed_pose = data['first_observed_pose'].astype(np.float64)
+        if 'model_version' in data:
+            expected = (FIRST_HEADING_VERSION if pairs.first_observed_pose is not None
+                        else 'v2' if pairs.history_context is not None else 'v1')
+            if data['model_version'].item() != expected:
+                raise ValueError('NPZ model version does not match its history and first-heading fields')
     pairs.validate()
     if pairs.split != split:
         raise ValueError('Expected {} split in {}'.format(split, path))
@@ -124,7 +137,8 @@ def subset_pairs(pairs: MotionPairs, limit, seed: int):
                      query_timestamps_us=pairs.query_timestamps_us[indices],
                      scene_names=pairs.scene_names[indices],
                      history_context=None if pairs.history_context is None else pairs.history_context[indices],
-                     history_timestamps_us=None if pairs.history_timestamps_us is None else pairs.history_timestamps_us[indices])
+                     history_timestamps_us=None if pairs.history_timestamps_us is None else pairs.history_timestamps_us[indices],
+                     first_observed_pose=None if pairs.first_observed_pose is None else pairs.first_observed_pose[indices])
     return subset, indices.tolist()
 
 
@@ -160,10 +174,26 @@ def toy_pairs(count: int, seed: int, split: str) -> MotionPairs:
     return pairs
 
 
+def transform_ctrv9(states: torch.Tensor, first_pose: torch.Tensor, *,
+                    to_global: bool = False) -> torch.Tensor:
+    """Convert CTRV9 states to/from a fixed frame at the first observed box pose."""
+    origin, heading = first_pose[:, :3], first_pose[:, 3]
+    position = states[:, :3] if to_global else states[:, :3] - origin
+    rotation = heading if to_global else -heading
+    cos, sin = rotation.cos(), rotation.sin()
+    x, y, z = position.unbind(dim=1)
+    position = torch.stack((cos*x - sin*y, sin*x + cos*y, z), dim=1)
+    if to_global:
+        position = position + origin
+    yaw = states[:, 7] + rotation
+    wrapped_yaw = torch.atan2(torch.sin(yaw), torch.cos(yaw))
+    return torch.cat((position, states[:, 3:7], wrapped_yaw[:, None], states[:, 8:]), dim=1)
+
+
 def predict_batch(model: torch.nn.Module, solver: RKF45,
                   initial: torch.Tensor, delta_t_s: torch.Tensor, return_stats=False,
-                  history_context=None):
-    """Local translation only; no rotation or future-target access.
+                  history_context=None, *, position_is_local: bool = False):
+    """Integrate in the supplied local frame, or center global input at the source.
 
     Each row has its own dt. Integrate normalized time s in [0,1]:
     dx/ds = dt_i * f(dt_i*s, x). Keep the physical RKF45 max step bound.
@@ -171,7 +201,8 @@ def predict_batch(model: torch.nn.Module, solver: RKF45,
     if (initial.ndim != 2 or initial.shape[1] != 9 or delta_t_s.shape != initial.shape[:1]
             or not torch.isfinite(delta_t_s).all() or torch.any(delta_t_s <= 0)):
         raise ValueError('Expected (N,9) states and positive finite (N,) durations')
-    local = torch.cat((torch.zeros_like(initial[:, :3]), initial[:, 3:]), dim=-1)
+    local = initial if position_is_local else torch.cat(
+        (torch.zeros_like(initial[:, :3]), initial[:, 3:]), dim=-1)
     normalized_solver = RKF45(solver.rtol, solver.atol,
                              solver.max_step_s / delta_t_s.max().item(), solver.max_steps)
     if isinstance(model, HistoryConditionedCTRVDynamics):
@@ -185,7 +216,8 @@ def predict_batch(model: torch.nn.Module, solver: RKF45,
             derivative = model(elapsed * delta_t_s, state)
         return delta_t_s[:, None] * derivative
     result, stats = normalized_solver.integrate(rhs, local, 1.0)
-    prediction = torch.cat((result[:, :3] + initial[:, :3], result[:, 3:]), dim=-1)
+    prediction = result if position_is_local else torch.cat(
+        (result[:, :3] + initial[:, :3], result[:, 3:]), dim=-1)
     return (prediction, stats) if return_stats else prediction
 
 
@@ -209,10 +241,14 @@ def physical_ctrv(initial, delta_t_s):
 def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
               batch_size: int, scales: torch.Tensor,
               optimizer=None, generator=None, collect_predictions=False,
-              physical=False, progress_every=0, label='', failure_path=None):
+              physical=False, progress_every=0, label='', failure_path=None, *,
+              first_heading_frame: bool = False):
     training = optimizer is not None
     if isinstance(model, HistoryConditionedCTRVDynamics) and pairs.history_context is None:
         raise ValueError('V2 requires a history-valid dataset')
+    frame_poses = pairs.first_observed_pose if first_heading_frame else None
+    if first_heading_frame and frame_poses is None:
+        raise ValueError('First-heading training requires first_observed_pose in the v2.1 dataset')
     if physical and training:
         raise ValueError('Physical baseline cannot train')
     model.train(training)
@@ -229,13 +265,18 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
         idx = order[start:start + batch_size]
         initial = torch.as_tensor(pairs.initial[idx], dtype=torch.float64, device=device)
         target = torch.as_tensor(pairs.target[idx], dtype=torch.float64, device=device)
+        first_pose = None
+        if frame_poses is not None:
+            first_pose = torch.as_tensor(frame_poses[idx], dtype=torch.float64, device=device)
+            initial = transform_ctrv9(initial, first_pose)
+            target = transform_ctrv9(target, first_pose)
         # Subtract integer timestamps before converting to floating-point seconds.
         dt = torch.as_tensor((pairs.query_timestamps_us[idx] - pairs.timestamps_us[idx]) * 1e-6,
                              dtype=torch.float64, device=device)
         gradient_norm = None
         with torch.set_grad_enabled(training):
             if physical:
-                prediction = torch.as_tensor(physical_ctrv(pairs.initial[idx], dt.cpu().numpy()),
+                prediction = torch.as_tensor(physical_ctrv(initial.cpu().numpy(), dt.cpu().numpy()),
                                              device=device, dtype=torch.float64)
                 stats = dict(nfev=0, accepted_steps=0, rejected_steps=0)
             else:
@@ -243,7 +284,8 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
                     pairs.history_context[idx], dtype=torch.float64, device=device)
                 try:
                     prediction, stats = predict_batch(model, solver, initial, dt, return_stats=True,
-                                                       history_context=context)
+                                                       history_context=context,
+                                                       position_is_local=first_heading_frame)
                 except RuntimeError as error:
                     if failure_path is not None:
                         write_json(failure_path, dict(label=label, source_rows=idx.tolist(),
@@ -275,7 +317,9 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
         errors9[:, 7] = errors[:, 3].detach().cpu().numpy()
         diagnostics.add(errors9, pairs.initial[idx, 6], stats, gradient_norm)
         if predictions is not None:
-            predictions[idx] = prediction.detach().cpu().numpy()
+            global_prediction = (transform_ctrv9(prediction.detach(), first_pose, to_global=True)
+                                 if first_pose is not None else prediction.detach())
+            predictions[idx] = global_prediction.cpu().numpy()
         if progress_every and diagnostics.batches % progress_every == 0:
             print('{} {}/{} pairs | {:.1f}s'.format(label, min(start+batch_size, n), n,
                                                    time.perf_counter()-started), flush=True)
@@ -293,8 +337,9 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--toy', action='store_true', help='Synthetic smoke test, not nuScenes training')
-    parser.add_argument('--model', choices=['v1', 'v2'], default='v1')
-    parser.add_argument('--v1-checkpoint', type=Path, help='Frozen trained V1 reference (required for V2)')
+    parser.add_argument('--model', choices=['v1', *HISTORY_MODEL_VERSIONS], default='v1',
+                        help='v2 uses global axes; v2.1 uses the first observed object heading')
+    parser.add_argument('--v1-checkpoint', type=Path, help='Frozen trained V1 reference for v2 and v2.1')
     parser.add_argument('--train-data', type=Path)
     parser.add_argument('--val-data', type=Path)
     parser.add_argument('--output-dir', type=Path, required=True, help='New or empty output directory')
@@ -319,25 +364,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def validate_v2_full_data(paths, pair_sets):
+def validate_v2_full_data(paths, pair_sets, model_version='v2'):
     """Require completed full official extraction; never hardcode V1 row counts."""
     from nuscenes.utils.splits import create_splits_scenes
     official = create_splits_scenes()
     for split, path, pairs in zip(('train', 'val'), paths, pair_sets):
         report = json.loads(path.with_name('extraction.json').read_text())
         entry = report['splits'][split]
-        if (report.get('model') != 'v2' or not report.get('full_official_splits')
+        if (report.get('model') != model_version or not report.get('full_official_splits')
                 or report.get('dataset') != 'nuscenes' or report.get('version') != 'v1.0-trainval'
                 or report.get('max_gap_s') != 1.0 or pairs.history_context is None
                 or set(entry['scenes_requested']) != set(official[split])
                 or entry['pairs'] != len(pairs.initial)
                 or entry['output_sha256'] != hashlib.sha256(path.read_bytes()).hexdigest()):
-            raise ValueError('V2 full training requires complete official, hash-matched V2 extraction: ' + split)
+            raise ValueError(f'{model_version} full training requires complete official, '
+                             f'hash-matched {model_version} extraction: {split}')
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    uses_history = args.model in HISTORY_MODEL_VERSIONS
+    first_heading_frame = args.model == FIRST_HEADING_VERSION
     # Required by deterministic CUDA backward, before CUDA context creation.
     os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
     for name in ('epochs', 'batch_size', 'hidden_dim', 'toy_train_size', 'toy_val_size'):
@@ -359,15 +407,15 @@ def main() -> None:
         parser.error('CUDA unavailable; explicitly use --device cpu for a CPU test')
     if args.output_dir.exists() and (not args.output_dir.is_dir() or any(args.output_dir.iterdir())):
         parser.error('output directory is nonempty; choose a new path to preserve prior runs')
-    if args.model == 'v2':
+    if uses_history:
         if args.toy or args.v1_checkpoint is None:
-            parser.error('V2 requires real history pairs and --v1-checkpoint for the frozen comparison')
+            parser.error(f'{args.model} requires real history pairs and --v1-checkpoint for the frozen comparison')
         if (args.hidden_dim != 32 or args.batch_size != 64 or args.lr != .003 or args.seed != 42
                 or args.epochs > 80 or args.patience != 10 or args.loss_scales != [1., 1., 1., .1, .1]
                 or (args.rtol, args.atol, args.max_step_s) != (1e-5, 1e-7, .05)):
-            parser.error('V2 requires the specified 258-parameter, float64, seed42, Adam/T2 protocol')
+            parser.error(f'{args.model} requires the specified 258-parameter, float64, seed42, Adam/T2 protocol')
     elif args.v1_checkpoint is not None:
-        parser.error('--v1-checkpoint is a frozen comparison for V2 only')
+        parser.error('--v1-checkpoint is a frozen comparison for v2 and v2.1')
     if args.full_training:
         if (args.toy or args.max_train_pairs is not None or args.max_val_pairs is not None
                 or args.epochs > 80 or args.patience != 10 or args.hidden_dim != 32
@@ -386,20 +434,23 @@ def main() -> None:
         train, val = load_pairs(args.train_data, 'train'), load_pairs(args.val_data, 'val')
     if set(train.scene_names) & set(val.scene_names):
         raise ValueError('Train/validation scene overlap is forbidden')
-    if args.model == 'v2' and (train.history_context is None or val.history_context is None):
-        parser.error('V2 requires both train and validation V2 history datasets')
-    if args.full_training and args.model == 'v2':
-        validate_v2_full_data((args.train_data, args.val_data), (train, val))
+    if uses_history and (train.history_context is None or val.history_context is None):
+        parser.error(f'{args.model} requires both train and validation history datasets')
+    if first_heading_frame and (train.first_observed_pose is None or val.first_observed_pose is None):
+        parser.error('v2.1 requires first_observed_pose in both NPZs. '
+                     'Extract with ctmot.training.extract_nuscenes --model v2.1 into a new directory.')
+    if args.full_training and uses_history:
+        validate_v2_full_data((args.train_data, args.val_data), (train, val), args.model)
     if args.full_training and args.model == 'v1' and (len(train.initial), len(val.initial)) != (366549, 70835):
         parser.error('Full protocol expects exactly 366549 train and 70835 validation pairs')
     source_counts = {'train': len(train.initial), 'val': len(val.initial)}
     train, train_indices = subset_pairs(train, args.max_train_pairs, args.seed)
     val, val_indices = subset_pairs(val, args.max_val_pairs, args.seed + 1)
-    model_type = HistoryConditionedCTRVDynamics if args.model == 'v2' else NeuralCTRVDynamics
+    model_type = HistoryConditionedCTRVDynamics if uses_history else NeuralCTRVDynamics
     model = model_type(hidden_dim=args.hidden_dim).to(args.device)
     frozen_v1 = None
     reference_info = None
-    if args.model == 'v2':
+    if uses_history:
         checkpoint = torch.load(args.v1_checkpoint, map_location='cpu', weights_only=True)
         if checkpoint['model_class'] != 'NeuralCTRVDynamics' or checkpoint['hidden_dim'] != 32:
             raise ValueError('Expected the existing trained 2D V1 checkpoint')
@@ -418,8 +469,9 @@ def main() -> None:
     scales = torch.tensor(args.loss_scales, dtype=torch.float64, device=args.device)
     generator = torch.Generator().manual_seed(args.seed)
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    config.update(state_layout=STATE_LAYOUT, loss_fields=LOSS_FIELDS,
+    config.update(state_layout=STATE_LAYOUT, loss_fields=LOSS_FIELDS, model_version=args.model,
                   coordinate_frame='global', object_class='car', dtype='float64',
+                  training_coordinate_frame=FIRST_HEADING_FRAME if first_heading_frame else 'global',
                   train_count=len(train.initial), val_count=len(val.initial),
                   source_pair_counts=source_counts,
                   optimizer='Adam', optimizer_betas=[.9, .999], optimizer_eps=1e-8,
@@ -443,11 +495,13 @@ def main() -> None:
                   cublas_workspace_config=os.environ['CUBLAS_WORKSPACE_CONFIG'],
                   device_name=torch.cuda.get_device_name(0) if args.device == 'cuda' else 'cpu',
                   command=shlex.join([sys.executable] + sys.argv), input_sha256={})
-    if args.model == 'v2':
+    if uses_history:
         config.update(model_class=type(model).__name__, input_layout=[
             'current_speed', 'current_yaw_rate', 'history_speed', 'history_yaw_rate', 'history_delta_t_s'],
             context_policy='source-time fixed history; current speed/yaw_rate read from integrated state',
             frozen_v1=reference_info, initialization='fresh PyTorch hidden; zero output weights/bias')
+        if first_heading_frame:
+            config['training_frame_anchor'] = 'per-window object pose at t_-2, with its box heading as +X'
         for path in (Path(__file__).resolve().parents[1] / 'models/history_dynamics.py',
                      Path(__file__).with_name('extract_nuscenes.py').resolve()):
             config['source_sha256'][str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -461,7 +515,8 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     # Optional failure log, isolated to this run, with no solver/tracker changes.
     from functools import partial
-    evaluate = partial(run_epoch, failure_path=args.output_dir / 'failure.json')
+    evaluate = partial(run_epoch, failure_path=args.output_dir / 'failure.json',
+                       first_heading_frame=first_heading_frame)
     write_json(args.output_dir / 'config.json', config)
     started = time.perf_counter()
     print('Starting {} training / {} validation pairs on {} (batch {})'.format(
@@ -491,7 +546,7 @@ def main() -> None:
         payload = {'model_state_dict': {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
                    'model_class': type(model).__name__, 'hidden_dim': args.hidden_dim,
                    'epoch': epoch, 'validation': metrics, 'config': config}
-        if args.model == 'v2':
+        if uses_history:
             payload.update(optimizer_state_dict=optimizer.state_dict(),
                            torch_rng_state=torch.get_rng_state(), generator_state=generator.get_state(),
                            cuda_rng_states=torch.cuda.get_rng_state_all() if args.device == 'cuda' else [],
@@ -539,7 +594,7 @@ def main() -> None:
                                            'validation_seconds': val_metrics['seconds'],
                                            'wall_seconds_including_artifacts': epoch_seconds,
                                            'train_pairs': len(train.initial), 'val_pairs': len(val.initial),
-                                           'full_data': bool(args.full_training) if args.model == 'v2' else
+                                           'full_data': bool(args.full_training) if uses_history else
                                                         (len(train.initial), len(val.initial)) == (366549, 70835)}
             write_json(args.output_dir / 'first_epoch_timing.json', report['first_epoch_timing'])
         write_json(args.output_dir / 'metrics.json', report)
@@ -583,7 +638,7 @@ def main() -> None:
     report['finalization_status'] = 'complete'
     report['elapsed_seconds'] = time.perf_counter() - started
     write_json(args.output_dir / 'metrics.json', report)
-    if args.model == 'v2':
+    if uses_history:
         from ctmot.training.reporting import write_v2_readme
         write_v2_readme(args.output_dir, config, report, metrics)
     print('Saved {} | {} | best epochs {}'.format(args.output_dir, report['status'], best_epochs), flush=True)

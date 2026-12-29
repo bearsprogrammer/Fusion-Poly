@@ -3,6 +3,23 @@ import torch
 from torch import nn
 
 
+HISTORY_MODEL_VERSIONS = ('v2', 'v2.1')
+FIRST_HEADING_VERSION = 'v2.1'
+FIRST_HEADING_FRAME = 'first_observed_heading'
+
+
+def history_checkpoint_version(checkpoint: dict) -> str:
+    """Recognize legacy V2 and the first-heading runs made before explicit versioning."""
+    config = checkpoint.get('config', {})
+    frame = config.get('training_coordinate_frame', 'global')
+    if frame not in ('global', FIRST_HEADING_FRAME):
+        raise ValueError(f'Unknown history checkpoint training coordinate frame: {frame}')
+    expected = FIRST_HEADING_VERSION if frame == FIRST_HEADING_FRAME else 'v2'
+    if config.get('model_version', expected) != expected:
+        raise ValueError('History checkpoint model version and training coordinate frame disagree')
+    return expected
+
+
 class HistoryConditionedCTRVDynamics(nn.Module):
     """Learn [longitudinal acceleration, angular acceleration] from 5 features.
 

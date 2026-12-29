@@ -17,14 +17,17 @@ import yaml
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.models import NeuralCTRVDynamics
-from ctmot.models.history_dynamics import HistoryConditionedCTRVDynamics
+from ctmot.models.history_dynamics import (FIRST_HEADING_FRAME, HistoryConditionedCTRVDynamics,
+                                          history_checkpoint_version)
 from ctmot.solvers import RKF45
-from ctmot.training.train import STATE_LAYOUT, load_pairs, subset_pairs, predict_batch, physical_ctrv
+from ctmot.training.train import (STATE_LAYOUT, load_pairs, subset_pairs, predict_batch,
+                                  physical_ctrv, transform_ctrv9)
 from ctmot.training.evaluate_tolerance import accuracy, differences, distribution, efficiency, sync
 from ctmot.training.reporting import write_json, write_csv
 
 ROOT = Path(__file__).resolve().parents[2]
-KINDS = ('vanilla_ctrv', 'physical_ctrv', 'physical_ctrv_ode', 'neural_ode_v1', 'neural_ode_v2')
+HISTORY_KINDS = {'neural_ode_v2': 'v2', 'neural_ode_v2_1': 'v2.1'}
+KINDS = ('vanilla_ctrv', 'physical_ctrv', 'physical_ctrv_ode', 'neural_ode_v1', *HISTORY_KINDS)
 SCALES = np.array([1., 1., 1., .1, .1])
 TRACK_METRICS = ('amota', 'amotp', 'mota', 'ids', 'frag', 'fp', 'fn', 'recall', 'lgd')
 CLASSES = ('bicycle', 'bus', 'car', 'motorcycle', 'pedestrian', 'trailer', 'truck')
@@ -152,22 +155,28 @@ def make_model(spec, device):
         raise ValueError('Unsupported model kind (no new motion model implemented): '+kind)
     info = dict(kind=kind, dtype='float64', checkpoint=None, epoch=None,
                 device='cpu' if kind in KINDS[:2] else str(device),
-                context_policy='fixed source-time history' if kind == 'neural_ode_v2' else 'history ignored')
+                context_policy='fixed source-time history' if kind in HISTORY_KINDS else 'history ignored',
+                integration_frame=FIRST_HEADING_FRAME if kind == 'neural_ode_v2_1' else 'global_axes')
     if kind in KINDS[:2]:
         return None, info
     if kind == 'physical_ctrv_ode':
         model = NeuralCTRVDynamics()
         info['implementation'] = 'Existing zero-residual NeuralCTRVDynamics, a=alpha=0; includes its MLP forward overhead'
     else:
+        if not spec.get('checkpoint'):
+            raise ValueError('Specify a checkpoint for '+kind)
         checkpoint_path = resolve(spec['checkpoint'])
         checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
-        cls = HistoryConditionedCTRVDynamics if kind == 'neural_ode_v2' else NeuralCTRVDynamics
+        cls = HistoryConditionedCTRVDynamics if kind in HISTORY_KINDS else NeuralCTRVDynamics
         if checkpoint['model_class'] != cls.__name__:
             raise ValueError('Checkpoint model class does not match '+kind)
+        version = history_checkpoint_version(checkpoint) if kind in HISTORY_KINDS else 'v1'
+        if kind in HISTORY_KINDS and version != HISTORY_KINDS[kind]:
+            raise ValueError(f'Checkpoint version {version} does not match {kind}')
         model = cls(hidden_dim=checkpoint['hidden_dim'])
         model.load_state_dict(checkpoint['model_state_dict'])
         info.update(checkpoint=str(checkpoint_path), checkpoint_sha256=sha256(checkpoint_path),
-                    epoch=int(checkpoint['epoch']), model_class=checkpoint['model_class'],
+                    epoch=int(checkpoint['epoch']), model_class=checkpoint['model_class'], model_version=version,
                     training_conditions={k: checkpoint['config'].get(k) for k in
                         ('rtol', 'atol', 'train_count', 'val_count', 'batch_size', 'seed')})
     model.to(device).eval().requires_grad_(False)
@@ -175,7 +184,7 @@ def make_model(spec, device):
 
 
 def evaluate(spec, model, solver, initial, actual_dt, context, device, batch_size,
-             nominal_dt, warmups, repeats):
+             nominal_dt, warmups, repeats, *, first_observed_pose=None):
     """Model-only synchronized wall time; exclude metrics, copies, indexing and file I/O."""
     kind = spec['kind']
     used_dt = np.full(len(actual_dt), nominal_dt) if kind == 'vanilla_ctrv' else actual_dt.copy()
@@ -183,27 +192,38 @@ def evaluate(spec, model, solver, initial, actual_dt, context, device, batch_siz
     x = initial if analytic else torch.as_tensor(initial, device=device, dtype=torch.float64)
     dt = used_dt if analytic else torch.as_tensor(used_dt, device=device, dtype=torch.float64)
     history = None if analytic else torch.as_tensor(context, device=device, dtype=torch.float64)
+    anchor = None
+    if kind == 'neural_ode_v2_1':
+        if first_observed_pose is None:
+            raise ValueError('neural_ode_v2_1 requires v2.1 validation NPZ with first_observed_pose')
+        anchor = torch.as_tensor(first_observed_pose, device=device, dtype=torch.float64)
     active = torch.device('cpu') if analytic else device
     batches = [slice(i, min(i+batch_size, len(initial))) for i in range(0, len(initial), batch_size)]
     prediction = np.empty_like(initial)
     all_rows, totals, max_repeat_difference = [], [], 0.
-    def forward(bx, bt, bh):
+    def forward(bx, bt, bh, pose):
         if analytic:
             return physical_ctrv(bx, bt), dict(nfev=0, accepted_steps=0, rejected_steps=0)
-        return predict_batch(model, solver, bx, bt, return_stats=True, history_context=bh)
+        if pose is not None:
+            bx = transform_ctrv9(bx, pose)
+        y, stats = predict_batch(model, solver, bx, bt, return_stats=True, history_context=bh,
+                                 position_is_local=pose is not None)
+        return (transform_ctrv9(y, pose, to_global=True) if pose is not None else y), stats
     with torch.no_grad():
         first = batches[0]
         try:
             for _ in range(warmups):
-                forward(x[first], dt[first], None if history is None else history[first])
+                forward(x[first], dt[first], None if history is None else history[first],
+                        None if anchor is None else anchor[first])
             sync(active)
             for repeat in range(repeats):
                 rows = []
                 for b, section in enumerate(batches):
                     bx, bt = x[section], dt[section]
                     bh = None if history is None else history[section]
+                    pose = None if anchor is None else anchor[section]
                     sync(active); started = time.perf_counter()
-                    y, stats = forward(bx, bt, bh)
+                    y, stats = forward(bx, bt, bh, pose)
                     sync(active); seconds = time.perf_counter()-started
                     values = y if analytic else y.cpu().numpy()
                     if not np.isfinite(values).all():
@@ -331,12 +351,14 @@ def tracking_rows(sources, model_infos):
 def select_cases(common, errors, seed, count):
     """Small balanced diagnostic selection, not a representative performance estimate."""
     groups = {}
-    if all(k in errors for k in ('neural_ode_v2', 'neural_ode_v1', 'physical_ctrv')):
-        v2, v1, physical = (errors[k] for k in ('neural_ode_v2', 'neural_ode_v1', 'physical_ctrv'))
-        improvement = np.minimum(v1-v2, physical-v2)
-        worsening = v2-np.maximum(v1, physical)
-        groups['v2_improves_both'] = [int(i) for i in np.argsort(-improvement, kind='stable') if improvement[i] > 0][:count]
-        groups['v2_worsens_both'] = [int(i) for i in np.argsort(-worsening, kind='stable') if worsening[i] > 0][:count]
+    for kind, version in HISTORY_KINDS.items():
+        if all(k in errors for k in (kind, 'neural_ode_v1', 'physical_ctrv')):
+            candidate, v1, physical = (errors[k] for k in (kind, 'neural_ode_v1', 'physical_ctrv'))
+            improvement = np.minimum(v1-candidate, physical-candidate)
+            worsening = candidate-np.maximum(v1, physical)
+            prefix = version.replace('.', '_')
+            groups[prefix+'_improves_both'] = [int(i) for i in np.argsort(-improvement, kind='stable') if improvement[i] > 0][:count]
+            groups[prefix+'_worsens_both'] = [int(i) for i in np.argsort(-worsening, kind='stable') if worsening[i] > 0][:count]
     for key, values in [('large_acceleration_or_deceleration', common['gt_secant_acceleration_m_s2']),
                         ('large_yaw_rate_change', common['gt_secant_angular_acceleration_rad_s2']),
                         ('large_actual_nominal_dt_difference', common['actual_nominal_delta_t_difference_s'])]:
@@ -359,7 +381,8 @@ def write_readme(output, manifest):
         '- Vanilla CTRV nominal Δt={}s; Actual 모델은 저장된 정수 μs 차이를 초로 변환한다.'.format(manifest['nominal_delta_t_s']),
         '- High tracking의 nominal0.25s/event와 GT keyframe0.5s benchmark는 구분한다.',
         '- Physical analytic은 기존 CTRV의 |yaw_rate|<0.001 직선 근사를 포함한다. Physical ODE는 기존 zero-residual 모델이며 NN forward 비용도 포함한다.',
-        '- Neural V1/V2와 Physical ODE는 공통 tolerance, float64. V2 history는 interval 동안 source-time context로 고정된다.',
+        '- Neural ODE와 Physical ODE는 공통 tolerance와 float64를 사용한다.',
+        '- V2와 V2.1의 history context는 적분 구간 동안 고정된다. V2.1은 첫 heading 좌표계에서 적분하고 global로 복원한다.',
         '- Loss = mean(([dx,dy,dv,wrapped_dyaw,domega]/[1,1,1,.1,.1])**2): 각 normalized error를 제곱한 후 5개 성분과 sample에 대해 평균한다.',
         '- XY RMSE=sqrt(mean(dx²+dy²)). Moving은 source speed≥0.5m/s, slow는 <0.5m/s.',
         '- Signed error=prediction−GT. Yaw만 atan2(sin(error),cos(error))로 wrap한다.',
@@ -395,7 +418,8 @@ def write_readme(output, manifest):
         '- Config의 상대 경로는 저장소 루트 기준이다. YAML/JSON을 지원한다. CLI --models와 --v1/--v2-checkpoint로 선택/교체한다.',
         '', '## 실행 명령', '', '```bash', manifest['command'], '```', '',
         '```python', 'import numpy as np', 'd = np.load("prediction_samples.npz", allow_pickle=False)',
-        'ids = d["sample_id"]', 'v2 = d["neural_ode_v2__predicted_target_state"]',
+        'ids = d["sample_id"]',
+        f'prediction = d["{next(iter(manifest["models"]))}__predicted_target_state"]',
         'gt = d["gt_target_state"]', '```', '']
     (output/'README.md').write_text('\n'.join(lines))
 
@@ -406,9 +430,10 @@ def build_parser():
     parser.add_argument('--data', type=Path, default=Path('Fusion_Poly_EXP/training/nuscenes_gt_history_v2/val_pairs.npz'))
     parser.add_argument('--dataroot', type=Path, default=Path.home()/'dataset/nuScenes/full_trainval')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--models', nargs='+', help='Configured model names; default all')
+    parser.add_argument('--models', nargs='+', help='Configured model names; default models are set by the config')
     parser.add_argument('--v1-checkpoint', type=Path)
     parser.add_argument('--v2-checkpoint', type=Path)
+    parser.add_argument('--v2-1-checkpoint', type=Path)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--expected-pairs', type=int, default=66589)
@@ -449,16 +474,23 @@ def main():
         raise ValueError('Model names must be unique safe array prefixes')
     if args.models and (len(set(args.models)) != len(args.models) or not set(args.models).issubset(names)):
         raise ValueError('Unknown/duplicate configured model names')
-    specs = [s.copy() for s in specs if args.models is None or s['name'] in args.models]
+    overrides = {'neural_ode_v1': args.v1_checkpoint, 'neural_ode_v2': args.v2_checkpoint,
+                 'neural_ode_v2_1': args.v2_1_checkpoint}
+    specs = [s.copy() for s in specs if (s['name'] in args.models if args.models is not None else
+            s.get('enabled_by_default', True) or overrides.get(s['kind']) is not None)]
     if not specs:
         raise ValueError('At least one model is required')
     for spec in specs:
-        override = args.v1_checkpoint if spec['kind'] == 'neural_ode_v1' else args.v2_checkpoint if spec['kind'] == 'neural_ode_v2' else None
+        override = overrides.get(spec['kind'])
         if override is not None:
             spec['checkpoint'] = str(override)
     data = resolve(args.data); dataroot = resolve(args.dataroot)
     print('Loading common validation rows and exact sample metadata', flush=True)
     pairs, common = common_data(data, dataroot, args.max_samples, args.seed, args.expected_pairs)
+    if any(s['kind'] == 'neural_ode_v2_1' for s in specs):
+        if pairs.first_observed_pose is None:
+            raise ValueError('neural_ode_v2_1 requires v2.1 validation NPZ with first_observed_pose')
+        common['first_observed_pose'] = pairs.first_observed_pose
     derived, masks = motion_groups(common, config['motion_groups']); common.update(derived)
     common['actual_nominal_delta_t_difference_s'] = common['actual_prediction_delta_t_s']-args.nominal_delta_t_s
     common['model_names'] = np.array([s['name'] for s in specs])
@@ -498,9 +530,11 @@ def main():
             manifest['models'][name] = info; write_json(out/'manifest.json', manifest)
             prediction, used, computational, timing, batches = evaluate(spec, model, solver,
                 pairs.initial, common['actual_prediction_delta_t_s'], pairs.history_context, device,
-                args.batch_size, args.nominal_delta_t_s, args.warmup_batches, args.repeats)
+                args.batch_size, args.nominal_delta_t_s, args.warmup_batches, args.repeats,
+                first_observed_pose=pairs.first_observed_pose)
             metric = prediction_metrics(prediction, pairs.target, pairs.initial[:, 6])
-            summaries.append(dict(model=name, kind=spec['kind'], epoch=info['epoch'], dtype='float64',
+            summaries.append(dict(model=name, kind=spec['kind'], model_version=info.get('model_version'),
+                                  integration_frame=info['integration_frame'], epoch=info['epoch'], dtype='float64',
                                   device=info['device'], batch_size=args.batch_size, **metric, **computational))
             error = differences(prediction, pairs.target); xy = np.linalg.norm(error[:, :2], axis=1)
             common.update({name+'__'+k: v for k, v in dict(predicted_target_state=prediction,
@@ -516,7 +550,8 @@ def main():
             if len(latency_idx):
                 _, _, cost, timing1, raw_latency = evaluate(spec, model, solver, pairs.initial[latency_idx],
                     common['actual_prediction_delta_t_s'][latency_idx], pairs.history_context[latency_idx],
-                    device, 1, args.nominal_delta_t_s, args.warmup_batches, args.repeats)
+                    device, 1, args.nominal_delta_t_s, args.warmup_batches, args.repeats,
+                    first_observed_pose=None if pairs.first_observed_pose is None else pairs.first_observed_pose[latency_idx])
                 latency.append(dict(model=name, sample_count=len(latency_idx), batch_size=1, **cost))
                 common.update({name+'__latency_batch_'+k: v for k, v in raw_latency.items()})
                 info['single_object_latency'] = timing1
