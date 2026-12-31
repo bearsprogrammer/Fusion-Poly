@@ -43,14 +43,17 @@ class V2HistoryTests(unittest.TestCase):
             instance.query_us = stamp
             instance.is_key_frame = data['key']
             instance.frame_id += 1
-            instance.corrected.update(data['matches'])
+            observed = set(data['matches']) | (set(data['states']) - instance.histories.keys())
             instance.valid_tras = {tid: SimpleNamespace(class_label=2, motion_management=SimpleNamespace(
-                state=posterior, frame_objects={instance.frame_id: SimpleNamespace(update_state=posterior)}))
-                for tid, posterior in data['states'].items()}
+                frame_objects={instance.frame_id: SimpleNamespace(
+                    update_state=value if tid in observed else None,
+                    predict_state=value if tid not in observed else None)}))
+                for tid, value in data['states'].items()}
 
         tracker.frame_id = 0
-        def event(stamp, key, posteriors, matches=(), first=False):
-            tracker.advance(dict(is_first_frame=first, key=key, states=posteriors, matches=matches), stamp)
+
+        def event(stamp, key, states, matches=(), first=False):
+            tracker.advance(dict(is_first_frame=first, key=key, states=states, matches=matches), stamp)
 
         with patch.object(CountingTracker, 'advance', autospec=True, side_effect=original_advance):
             event(1_000_000, True, {0: state(), 1: state(50.)}, first=True)
@@ -64,26 +67,67 @@ class V2HistoryTests(unittest.TestCase):
             event(2_250_000, False, {0: state(500.), 1: state(800.)}, (0, 1))
             tracker.predict_car(0, state(500.), 2_000_000)
             self.assertEqual(v2.predict.call_args.kwargs['history_context'], before)
-            event(2_500_000, True, {0: state(700.), 1: state(58.)}, (1,))
+            event(2_500_000, True, {0: state(11.), 1: state(58.)}, (1,))
+            self.assertEqual([node.updated for node in tracker.histories[0].states], [True, True, False])
+            event(2_750_000, False, {0: state(12.), 1: state(59.)})
+            tracker.predict_car(0, state(12.), 2_500_000)
+            np.testing.assert_allclose(v2.predict.call_args.kwargs['history_context'], (10., 0., .6))
+            self.assertEqual(tracker.counters['v2_calls_UUP_mid'], 1)
+            event(3_000_000, True, {0: state(13.), 1: state(60.)}, (1,))
+            self.assertEqual([node.updated for node in tracker.histories[0].states], [True, False, False])
+            event(3_250_000, False, {0: state(14.), 1: state(61.)})
+            tracker.predict_car(0, state(14.), 3_000_000)
+            self.assertEqual(v2.predict.call_args.kwargs['history_context'], (6., 0., .5))
+            event(3_500_000, True, {0: state(15.), 1: state(62.)}, (1,))
+            self.assertEqual(tracker.counters['history_buffer_resets'], 1)
             self.assertIsNone(tracker.histories[0].context())
-            tracker.predict_car(0, state(), 2_250_000)
-            self.assertEqual(tracker.counters['fallback_after_miss_key'], 1)
+            self.assertFalse(tracker.histories[0].states)
+            event(3_750_000, False, {0: state(16.), 1: state(63.)})
+            tracker.predict_car(0, state(16.), 3_500_000)
+            self.assertEqual(tracker.counters['fallback_after_miss_mid'], 1)
             self.assertIsNotNone(tracker.histories[1].context())
-            event(3_000_000, True, {0: state(10.), 2: state()}, (0,))
+            event(4_000_000, True, {0: state(17.), 2: state()})
             self.assertNotIn(1, tracker.histories)
             self.assertFalse(tracker.histories[2].after_miss)
+            self.assertFalse(tracker.histories[0].states)
+            event(4_500_000, True, {0: state(10.), 2: state()}, (0, 2))
             self.assertEqual(len(tracker.histories[0].states), 1)
-            event(3_500_000, True, {0: state(15.), 2: state()}, (0, 2))
-            event(4_000_000, True, {0: state(20.), 2: state()}, (0, 2))
+            event(5_000_000, True, {0: state(15.), 2: state()}, (0, 2))
+            event(5_500_000, True, {0: state(20.), 2: state()}, (0, 2))
             self.assertEqual(tracker.histories[0].context(), (10., 0., .5))
             v2.predict.side_effect = RuntimeError('solver failure')
             calls = v1.predict.call_count
             with self.assertRaisesRegex(RuntimeError, 'solver failure'):
-                tracker.predict_car(0, state(), 3_500_000)
+                tracker.predict_car(0, state(), 5_000_000)
             self.assertEqual(v1.predict.call_count, calls)
-            event(5_000_000, True, {0: state()}, first=True)
+            event(6_000_000, True, {0: state()}, first=True)
             self.assertIsNone(tracker.histories[0].context())
             self.assertFalse(tracker.histories[0].after_miss)
+
+    def test_configurable_history_size_preserves_latest_three_state_features(self):
+        with self.assertRaisesRegex(ValueError, '>= 3'):
+            PosteriorHistory(2)
+        history = PosteriorHistory(4)
+        history.append(state(0.), 1_000_000)
+        history.append(state(2.), 1_500_000, updated=False)
+        history.append(state(6.), 2_000_000, updated=False)
+        self.assertIsNone(history.context())
+        self.assertFalse(history.append(state(9.), 2_500_000, updated=False))
+        self.assertEqual(history.context(), (8., 0., .5))
+        self.assertTrue(history.append(state(13.), 3_000_000, updated=False))
+        self.assertFalse(history.states)
+
+    def test_3d_correction_replaces_prediction_after_short_gap(self):
+        history = PosteriorHistory()
+        history.append(state(0.), 1_000_000)
+        history.append(state(2.), 1_500_000)
+        history.append(state(5.), 2_000_000, updated=False)
+        self.assertEqual(history.context(), (4., 0., .5))
+        history.append(state(9.), 2_500_000)
+        self.assertEqual(history.context(), (6., 0., .5))
+        self.assertEqual([node.updated for node in history.states], [True, False, True])
+        history.append(state(11.), 3_000_000)
+        self.assertEqual(history.context(), (8., 0., .5))
 
     def test_direct_t3_flow_jacobian_and_covariance(self):
         model = HistoryConditionedCTRVDynamics(hidden_dim=6)

@@ -33,7 +33,7 @@ from ctmot.stage4.common import input_provenance, load_config, load_pickle, sort
 from ctmot.training.evaluate_tolerance import TOLERANCES
 from ctmot.training.reporting import write_csv, write_json
 from ctmot.training.stage1_tracking import timing_path
-from ctmot.training.v2_tracking import CountingTracker, HistoryTracker
+from ctmot.training.v2_tracking import DEFAULT_HISTORY_SIZE, CountingTracker, HistoryTracker
 
 ROOT = Path(__file__).resolve().parents[2]
 EXP = ROOT / 'Fusion_Poly_EXP'
@@ -194,8 +194,11 @@ def preflight(args):
                   original_manifest_sha256=digest(V1_REF), prediction_manifest_sha256=digest(PREDICTION_REF),
                   timing_policy='Cached sample / 3D detection timestamp for keyframes; max(camera timestamps) for mid',
                   covariance_policy='Same Stage 1 V1: key F P F.T + Q, mid P retained; original Q/R and updates',
-                  history_policy='3 consecutive 3D keyframe posteriors A,B,C; XY speed, wrapped yaw-rate, dt_AB from A→B; fixed through mid; reset after known miss',
-                  training_history_difference='Training uses GT pose differences and dt_BC as third feature. This run uses tracker posteriors and requested dt_AB.',
+                  history_size=args.history_size,
+                  history_policy=('Full keyframe buffer of 3D posteriors and predictions on misses; clear when all entries are predicted. '
+                                  'Use A→B from the latest three states A,B,C for XY speed, wrapped yaw-rate and dt_AB. Hold through mid.'),
+                  training_history_difference=('Training uses consecutive GT poses and dt_BC. Tracking uses filtered or predicted '
+                                               'states and dt_AB.'),
                   source_sha256=source_hashes(), code_commit=subprocess.check_output(
                       ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                   device='cpu', dtype='float64', torch_threads=1, split='val', version=NUSC_VERSION)
@@ -292,7 +295,7 @@ def scene_job(scene):
     config = yaml.safe_load(Path(record['tracker_config']).read_text())
     timing_path(output, scene)
     v1 = adapters.get('neural_ode_v1')
-    tracker = (HistoryTracker(config, v1, adapters[name]) if name in HISTORY_MODELS else
+    tracker = (HistoryTracker(config, v1, adapters[name], history_size=record['history_size']) if name in HISTORY_MODELS else
                CountingTracker(config, v1, original=name == 'vanilla_high'))
     results, elapsed = {}, 0.
     for step in cached['steps']:
@@ -314,7 +317,8 @@ def tracking_manifest(args, record, scenes):
     name = args.model
     checkpoints = {k: record['models'][k] for k in comparison_models(record)[1:]
                    if name == k or (name in HISTORY_MODELS and k == 'neural_ode_v1')}
-    return dict(model=name, policy=POLICY[name], code_commit=record['code_commit'],
+    history = {k: record[k] for k in ('history_size', 'history_policy')} if name in HISTORY_MODELS else {}
+    return dict(model=name, policy=POLICY[name], code_commit=record['code_commit'], **history,
                 preflight_sha256=digest(args.output_dir / 'preflight.json'), workers=args.workers,
                 scenes=scenes, command=shlex.join([sys.executable, '-m', __spec__.name, *sys.argv[1:]]),
                 runtime_scope='sum of per-event worker wall time, all classes; includes prediction, association, correction and timing I/O; excludes loading/deepcopy',
@@ -475,9 +479,13 @@ def evaluate(args):
     models = comparison_models(record)
     if args.model not in models:
         raise ValueError(f'{args.model} requires preflight --v2-1-checkpoint')
-    runs = {name: verified_run(args.output_dir, name, record) for name in models}
-    schedule_hash = shared_scope(runs, models)
-    run, _, status, _ = runs[args.model]
+    if args.standalone:
+        run, _, status, _ = verified_run(args.output_dir, args.model, record)
+        schedule_hash = fingerprint(status['schedules'])
+    else:
+        runs = {name: verified_run(args.output_dir, name, record) for name in models}
+        schedule_hash = shared_scope(runs, models)
+        run, _, status, _ = runs[args.model]
     path = run / 'evaluation'
     path.mkdir(exist_ok=True)
     with (path / '.evaluation.lock').open('a') as lock:
@@ -634,14 +642,20 @@ def main():
     check.add_argument('--cache-dir', type=Path, default=ROOT / 'ctmot/proto/outputs/stage4/inputs')
     check.add_argument('--dataroot', type=Path, default=Path.home() / 'dataset/nuScenes/full_trainval')
     check.add_argument('--v2-1-checkpoint', type=Path, help='Include an explicit v2.1 checkpoint in the comparison')
+    check.add_argument('--history-size', type=int, default=DEFAULT_HISTORY_SIZE,
+                       help='Number of keyframes required in the V2/V2.1 history buffer (minimum 3)')
     launch = commands.add_parser('track')
     launch.add_argument('--model', choices=(*MODELS, V2_1_MODEL), required=True)
     launch.add_argument('--workers', type=int, default=6)
     launch.add_argument('--scene', help='Single official val scene for smoke tests')
     official = commands.add_parser('evaluate')
     official.add_argument('--model', choices=(*MODELS, V2_1_MODEL), required=True)
+    official.add_argument('--standalone', action='store_true',
+                          help='Evaluate a single completed 150-scene run without other model runs')
     commands.add_parser('collect')
     args = parser.parse_args()
+    if args.action == 'preflight' and args.history_size < 3:
+        check.error('--history-size must be >= 3')
     args.output_dir = args.output_dir.resolve()
     {'preflight': preflight, 'track': track, 'evaluate': evaluate, 'collect': collect}[args.action](args)
 

@@ -673,20 +673,30 @@ Keyframe은 3D detection 기준인 sample timestamp, mid는 가장 늦은 카메
 직전 이벤트의 state 시각에서 현재 query까지 실제 Δt를 계산한다. 기존 V1과 같이 keyframe에서만
 `P⁻=F P Fᵀ+Q`를 적용하고 mid의 P는 유지한다. Q/R, correction, association, lifecycle은 기존 경로를 따른다.
 
-V2는 최초 3D 초기화와 실제 3D correction에서만 global posterior를 저장한다. 최근 연속 세 상태
-A, B, C가 주어지면 A→B의 XY 거리와 wrapped yaw 차이를 해당 구간의 Δt로 나눠 history 속력과
-회전율을 구한다. 현재 속력과 회전율은 V1과 동일한 필터 state에서 읽는다. 이 context는 C 이후
-다음 keyframe까지 고정한다. Keyframe에서 3D 매칭이 끊긴 사실을 확인한 뒤 history를 비우고,
-다시 세 상태를 모을 때까지 V1 T3를 호출한다. Solver 오류나 숫자 이상은 해당 scene 실패로 기록한다.
+V2와 V2.1은 keyframe에서 3D 초기화·보정 상태(U) 또는 보정 전 예측 상태(P)를 global 좌표로
+저장한다. 버퍼가 가득 차고 U가 하나 이상 있으면 V2를 사용한다. 최근 세 상태 A, B, C 중
+A→B의 XY 거리와 wrapped yaw 차이를 실제 Δt로 나눠 history 속력과 회전율을 구한다.
+Mid에서는 버퍼를 그대로 사용한다. P가 버퍼 전체를 채우면 비우고 다음 3D 보정까지 빈 상태를
+유지한다. 버퍼가 다시 찰 때까지 V1 T3를 사용한다. Solver 오류나 숫자 이상은 해당 scene 실패로 기록한다.
+Preflight의 `--history-size` 기본값과 최솟값은 3이다. 크기를 바꾸면 V2 활성화에 필요한
+keyframe 수와 초기화 조건이 바뀐다. 네트워크의 다섯 입력과 A→B 계산에는 최근 세 상태를 사용한다.
+크기별로 별도의 출력 경로를 사용한다. `runtime.json`의 `history_buffer_resets`와
+`v2_calls_<최근 세 상태>_<key|mid>`에서 초기화와 실제 호출 경로를 확인할 수 있다.
 
 **학습과 추적 입력 차이.** 학습에서는 GT에서 A→B의 속력과 회전율을 만들고 세 번째 특성은 B→C
-시간 간격을 사용했다. Task 3에서는 GT 대신 추적 posterior를 쓰며, 요청서에 따라 세 번째 특성도
+시간 간격을 사용했다. Task 3에서는 3D 보정 상태와 예측 상태를 쓰며, 세 번째 특성으로
 A→B 시간 간격을 사용한다. 따라서 V1과 V2의 성능 차이를 history feature만의 효과로 해석할 수 없다.
 
-V2.1을 포함하려면 새 `run_dir`를 사용하고 preflight에
-`--v2-1-checkpoint Fusion_Poly_EXP/training/neural_ode_v2_1_full/best_moving_xy.pt`를 넘긴 뒤
-아래 두 루프에 `neural_ode_v2_1`을 추가한다. V2.1은 첫 heading 좌표계에서 학습한 가중치를
-기존 global tracker state 경로에서 사용한다. 버전별 checkpoint와 해시는 각 실행 manifest에 남는다.
+**현재 V2.1 추적 비교 기준.** 별도 요청이 있을 때까지 history size 4와 epoch 29
+(`Fusion_Poly_EXP/training/neural_ode_v2_1_full/best_moving_xy.pt`)를 사용한다.
+V1 fallback은 epoch 36이며, 위의 RKF45 T3와 variational Jacobian 설정을 사용한다.
+기준 결과는 `Fusion_Poly_EXP/evaldata/task3_v2_1_tracking_history4`에 있다.
+V2.1을 실행할 때는 preflight에 `--history-size 4`와
+`--v2-1-checkpoint Fusion_Poly_EXP/training/neural_ode_v2_1_full/best_moving_xy.pt`를 지정한다.
+V2.1은 첫 heading 좌표계에서 학습한 가중치를 기존 global tracker state 경로에서 사용한다.
+버전별 checkpoint와 해시는 각 실행 manifest에 남는다.
+버퍼 크기 비교에서는 같은 checkpoint로 대상 모델만 실행하고, 공식 평가에 `evaluate --standalone`을
+추가하면 다른 모델을 다시 추적할 필요가 없다.
 
 저장소 루트의 conda `ctmot`에서 실행한다. 세 방법에 같은 worker 수를 사용한다. 아래는 전체 150 scene의
 사용자 실행용 명령이다. 공개할 ZIP에는 tracking 원본이나 로그를 넣지 않는다.
@@ -696,7 +706,7 @@ conda activate ctmot
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 (
 set -e -o pipefail
-run_dir=Fusion_Poly_EXP/evaldata/task3_v2_tracking_val
+run_dir=Fusion_Poly_EXP/evaldata/task3_v2_tracking_history3
 mkdir -p "$run_dir/logs"
 
 python -u -m ctmot.training.tracking_validation --output-dir "$run_dir" preflight \
