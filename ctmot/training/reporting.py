@@ -241,7 +241,7 @@ def final_comparison(output, pairs, predictions, metrics, source_rows, audit=Non
               '속력·yaw rate 라벨은 후방 구간 평균 차분으로 추정하며 정확한 순간 미분값이 아니다.',
               ('GT 사전학습과 실제 tracker posterior의 입력 분포는 다르며 현재 모델에는 history 입력이 없다.'
                if pairs.history_context is None else
-               'V2는 직전 causal history context를 사용한다. GT 사전학습과 tracker posterior의 입력 분포는 다르다.'),
+               '이 모델은 source 시점까지의 history를 사용한다. GT 사전학습과 tracker posterior의 입력 분포는 다르다.'),
               '속력 구간·scene별 변화와 degraded_cases.csv를 함께 확인한다. 오차만으로 악화의 인과 원인을 확정하지 않는다.']
     (output / 'analysis.txt').write_text('\n'.join(lines) + '\n')
     plot_comparison(output, metrics, summary)
@@ -282,18 +282,27 @@ def plot_comparison(output, metrics, summary):
     fig.savefig(output / 'speed_bins.pdf')
     plt.close(fig)
 
-def write_v2_readme(output, config, report, metrics):
+def write_history_readme(output, config, report, metrics):
     """Run-specific, same-row comparison; full results are analyzed after user training."""
-    lines = [f'# Neural ODE {config["model_version"]} — GT history 학습', '',
+    analytic_ctra = config.get('prediction_method') == 'analytic_ctra'
+    model_name = 'NN-conditioned Analytic CTRA' if analytic_ctra else f'Neural ODE {config["model_version"]}'
+    lines = [f'# {model_name} GT history 학습', '',
              f'- 학습 좌표계 `{config["training_coordinate_frame"]}`. 저장한 예측 좌표계 `global`.',
              '- 학습/검증 쌍: {}/{}. CUDA={}, float64, seed={}.'.format(
                  config['train_count'], config['val_count'], config['device'], config['seed']),
-             '- 모델: Linear(5,32) → Tanh → Linear(32,2), 258 parameters, fresh zero-residual 초기화.',
-             '- 입력: current speed/yaw rate + 고정 history speed/yaw rate/actual Δt.',
-             '- 적분 중 current state는 변하고 history context는 고정된다. State는 기존 CTRV9이다.',
-             '- Loss scales [1,1,1,0.1,0.1], Adam 0.003, batch 64, clip 10.',
-             '- RKF45 T2: rtol=1e-5, atol=1e-7, max_step=0.05 s.',
-             '- Moving: source speed ≥0.5 m/s. NFE 통계는 객체별이 아닌 batch별 RHS 호출 수.',
+             '- MLP 5 → {} → {} (Tanh), 파라미터 {}개, 출력층 0 초기화.'.format(
+                 config['hidden_dim'], 1 if analytic_ctra else 2, config['parameter_count']),
+             '- 입력은 current speed/yaw rate와 history speed/yaw rate/Δt다.',
+             ('- Source에서 종방향 가속도를 한 번 계산하고 고정 yaw rate와 Actual Δt로 CTRV9를 전이한다.'
+              if analytic_ctra else
+              '- 적분 중 current state는 변하고 history context는 고정된다. State는 기존 CTRV9이다.'),
+             '- Loss scales {}, Adam {}, batch {}, clip 10.'.format(
+                 config['loss_scales'], config['lr'], config['batch_size']),
+             ('- Yaw와 yaw rate loss는 공통 지표에 포함된다. 가속도 학습에는 XY와 speed만 기여한다.'
+              if analytic_ctra else '- RKF45 T2는 rtol=1e-5, atol=1e-7, max_step=0.05 s를 사용한다.'),
+             ('- Solver NFE와 step 수는 0으로 기록한다. MLP는 batch당 한 번 실행한다.'
+              if analytic_ctra else '- NFE는 batch별 RHS 호출 수다.'),
+             '- Moving 구간은 source speed ≥0.5 m/s다.',
              '- 상태: {}; 완료 epoch: {}; best epoch: {}.'.format(
                  report['status'], len(report['epochs']), report['best_epochs']),
              '', '## 동일 validation 쌍 비교', '',
@@ -310,17 +319,19 @@ def write_v2_readme(output, config, report, metrics):
               '- 소규모 sanity test는 학습 동작 확인용이며 모델 우위의 증거가 아니다.' if not config['full_training'] else
               '- 전체 학습 결과이다. Total Loss와 위치 예측 개선을 구분하고 속력별 악화 사례를 확인한다.',
               '- 모든 비교는 동일한 V2 history-valid 행, source/target, actual prediction Δt를 사용한다.',
-              '- 기존 V1은 다른 데이터 범위와 tolerance로 학습되었으므로 architecture-only ablation이 아니다.',
+              ('- Physical CTRV와 epoch 0 모델은 작은 회전율을 처리하는 수식에서 차이가 날 수 있다.'
+               if analytic_ctra else
+               '- 기존 V1은 다른 데이터 범위와 tolerance로 학습되었으므로 architecture-only ablation이 아니다.'),
               '- Positive XY speed와 구간 평균 backward-difference 라벨을 재사용한다. 순간 속도/가속도 정답이 아니다.',
               ('- 첫 관측 위치와 heading으로 학습·검증의 고정 좌표계를 정의한다.'
                if config['training_coordinate_frame'] == 'first_observed_heading' else
                '- Global 축을 유지하고 적분 시 source 위치를 원점으로 옮긴다.'),
               '- Tracker/association/covariance/Jacobian은 변경하거나 이 모델에 연결하지 않았다.',
-              '- config.json: 실행 조건·명령·원본 NPZ/V1 checkpoint 해시·subset 원본 행.',
+              '- config.json에 실행 조건, 명령, 입력 해시, subset 원본 행을 저장한다.',
               '- epochs.csv/metrics.json: RMSE, state loss, NFE mean/P95/max, steps, gradient norm, epoch time.',
               '- 오류 발생 시 첫 실패에서 중단하며 failure.json에 batch 행과 원인을 남긴다.',
               '- Checkpoint: best_loss/best_xy/best_moving_xy/last.pt. Epoch 0도 best 선택에 포함.',
-              '- V2 checkpoint에는 optimizer, CPU/CUDA RNG, shuffle generator 상태가 포함된다. 자동 resume CLI는 없다.',
+              '- Checkpoint에 optimizer, CPU/CUDA RNG, shuffle generator 상태를 저장한다.',
               '- comparison*.csv/json, degraded_cases.csv, final_predictions.npz: 동일 행별 최종 비교.',
               '- learning_curves.png/pdf, comparison.png/pdf, speed_bins.png/pdf.',
               '', '```bash', config['command'], '```', '']

@@ -1,4 +1,4 @@
-"""Train shared CTRV9 dynamics through RKF45; no tracker/inference changes.
+"""Train CTRV9 predictors with Neural ODE or closed-form CTRA.
 
 Run from the repository root: python -m ctmot.training.train --help
 The NPZ pair contract and supervised-target policy are in README.md here.
@@ -22,6 +22,7 @@ import torch
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ctmot.models import NeuralCTRVDynamics
+from ctmot.models.conditioned_ctra import HistoryConditionedCTRA
 from ctmot.models.history_dynamics import (FIRST_HEADING_FRAME, FIRST_HEADING_VERSION,
                                           HISTORY_MODEL_VERSIONS, HistoryConditionedCTRVDynamics)
 from ctmot.solvers import RKF45
@@ -31,6 +32,7 @@ from ctmot.training.reporting import (Diagnostics, EarlyStopping, epoch_csv_rows
 
 STATE_LAYOUT = ['x', 'y', 'z', 'w', 'l', 'h', 'speed', 'yaw', 'yaw_rate']
 LOSS_FIELDS = ['x', 'y', 'speed', 'yaw', 'yaw_rate']
+CTRA_MODEL = 'nn_conditioned_ctra'
 
 
 @dataclass
@@ -190,27 +192,36 @@ def transform_ctrv9(states: torch.Tensor, first_pose: torch.Tensor, *,
     return torch.cat((position, states[:, 3:7], wrapped_yaw[:, None], states[:, 8:]), dim=1)
 
 
-def predict_batch(model: torch.nn.Module, solver: RKF45,
+def predict_batch(model: torch.nn.Module, solver: Optional[RKF45],
                   initial: torch.Tensor, delta_t_s: torch.Tensor, return_stats=False,
                   history_context=None, *, position_is_local: bool = False):
-    """Integrate in the supplied local frame, or center global input at the source.
+    """Predict a batch at its actual horizons in the supplied coordinate frame.
 
-    Each row has its own dt. Integrate normalized time s in [0,1]:
+    Neural ODEs center global input at the source and integrate s in [0,1]:
     dx/ds = dt_i * f(dt_i*s, x). Keep the physical RKF45 max step bound.
     """
     if (initial.ndim != 2 or initial.shape[1] != 9 or delta_t_s.shape != initial.shape[:1]
             or not torch.isfinite(delta_t_s).all() or torch.any(delta_t_s <= 0)):
         raise ValueError('Expected (N,9) states and positive finite (N,) durations')
+    history_ode = isinstance(model, HistoryConditionedCTRVDynamics)
+    analytic_ctra = isinstance(model, HistoryConditionedCTRA)
+    if history_ode or analytic_ctra:
+        if (history_context is None or history_context.shape != (len(initial), 3)
+                or not torch.isfinite(history_context).all() or torch.any(history_context[:, 2] <= 0)):
+            raise ValueError('History prediction requires finite causal (N,3) history context')
+    if analytic_ctra:
+        prediction = model(initial, delta_t_s, history_context)
+        stats = dict(nfev=0, accepted_steps=0, rejected_steps=0)
+        return (prediction, stats) if return_stats else prediction
+    if solver is None:
+        raise ValueError('Neural ODE prediction requires an RKF45 solver')
     local = initial if position_is_local else torch.cat(
         (torch.zeros_like(initial[:, :3]), initial[:, 3:]), dim=-1)
     normalized_solver = RKF45(solver.rtol, solver.atol,
                              solver.max_step_s / delta_t_s.max().item(), solver.max_steps)
-    if isinstance(model, HistoryConditionedCTRVDynamics):
-        if (history_context is None or history_context.shape != (len(initial), 3)
-                or not torch.isfinite(history_context).all() or torch.any(history_context[:, 2] <= 0)):
-            raise ValueError('V2 prediction requires finite causal (N,3) history context')
+
     def rhs(elapsed: float, state: torch.Tensor) -> torch.Tensor:
-        if isinstance(model, HistoryConditionedCTRVDynamics):
+        if history_ode:
             derivative = model(elapsed * delta_t_s, state, history_context)
         else:
             derivative = model(elapsed * delta_t_s, state)
@@ -238,14 +249,15 @@ def physical_ctrv(initial, delta_t_s):
         np.matrix(state).T)).reshape(9) for state, dt in zip(initial, delta_t_s)])
 
 
-def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
+def run_epoch(model: torch.nn.Module, solver: Optional[RKF45], pairs: MotionPairs,
               batch_size: int, scales: torch.Tensor,
               optimizer=None, generator=None, collect_predictions=False,
               physical=False, progress_every=0, label='', failure_path=None, *,
               first_heading_frame: bool = False):
     training = optimizer is not None
-    if isinstance(model, HistoryConditionedCTRVDynamics) and pairs.history_context is None:
-        raise ValueError('V2 requires a history-valid dataset')
+    analytic_ctra = isinstance(model, HistoryConditionedCTRA)
+    if (analytic_ctra or isinstance(model, HistoryConditionedCTRVDynamics)) and pairs.history_context is None:
+        raise ValueError('History-conditioned training requires a history-valid dataset')
     frame_poses = pairs.first_observed_pose if first_heading_frame else None
     if first_heading_frame and frame_poses is None:
         raise ValueError('First-heading training requires first_observed_pose in the v2.1 dataset')
@@ -289,7 +301,9 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
                 except RuntimeError as error:
                     if failure_path is not None:
                         write_json(failure_path, dict(label=label, source_rows=idx.tolist(),
-                                   error=str(error), kind='solver_failure', completed_batches=diagnostics.batches))
+                                   error=str(error),
+                                   kind='analytic_prediction_failure' if analytic_ctra else 'solver_failure',
+                                   completed_batches=diagnostics.batches))
                     raise
             errors = residual(prediction, target)
             loss = ((errors / scales)**2).mean()
@@ -337,8 +351,8 @@ def run_epoch(model: torch.nn.Module, solver: RKF45, pairs: MotionPairs,
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--toy', action='store_true', help='Synthetic smoke test, not nuScenes training')
-    parser.add_argument('--model', choices=['v1', *HISTORY_MODEL_VERSIONS], default='v1',
-                        help='v2 uses global axes; v2.1 uses the first observed object heading')
+    parser.add_argument('--model', choices=['v1', *HISTORY_MODEL_VERSIONS, CTRA_MODEL], default='v1',
+                        help='v2.1 and nn_conditioned_ctra train in the first observed object heading frame')
     parser.add_argument('--v1-checkpoint', type=Path, help='Frozen trained V1 reference for v2 and v2.1')
     parser.add_argument('--train-data', type=Path)
     parser.add_argument('--val-data', type=Path)
@@ -358,9 +372,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--max-val-pairs', type=int, help='Optional seeded subset for a smoke test')
     parser.add_argument('--loss-scales', nargs=5, type=float, default=[1., 1., 1., 0.1, 0.1],
                         metavar='SCALE', help='Units for normalized x/y/speed/yaw/yaw_rate loss')
-    parser.add_argument('--rtol', type=float, default=1e-7)
-    parser.add_argument('--atol', type=float, default=1e-9)
-    parser.add_argument('--max-step-s', type=float, default=0.05)
+    parser.add_argument('--rtol', type=float, help='RKF45 relative tolerance (default 1e-7)')
+    parser.add_argument('--atol', type=float, help='RKF45 absolute tolerance (default 1e-9)')
+    parser.add_argument('--max-step-s', type=float, help='RKF45 max step in seconds (default 0.05)')
     return parser
 
 
@@ -384,8 +398,19 @@ def validate_v2_full_data(paths, pair_sets, model_version='v2'):
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    uses_history = args.model in HISTORY_MODEL_VERSIONS
-    first_heading_frame = args.model == FIRST_HEADING_VERSION
+    analytic_ctra = args.model == CTRA_MODEL
+    history_ode = args.model in HISTORY_MODEL_VERSIONS
+    uses_history = history_ode or analytic_ctra
+    first_heading_frame = args.model == FIRST_HEADING_VERSION or analytic_ctra
+    if analytic_ctra:
+        if args.toy:
+            parser.error(f'{CTRA_MODEL} requires v2.1 history data')
+        if any(option is not None for option in (args.rtol, args.atol, args.max_step_s)):
+            parser.error(f'{CTRA_MODEL} uses a closed-form transition. Omit RKF45 options.')
+    else:
+        args.rtol = 1e-7 if args.rtol is None else args.rtol
+        args.atol = 1e-9 if args.atol is None else args.atol
+        args.max_step_s = 0.05 if args.max_step_s is None else args.max_step_s
     # Required by deterministic CUDA backward, before CUDA context creation.
     os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
     for name in ('epochs', 'batch_size', 'hidden_dim', 'toy_train_size', 'toy_val_size'):
@@ -407,7 +432,7 @@ def main() -> None:
         parser.error('CUDA unavailable; explicitly use --device cpu for a CPU test')
     if args.output_dir.exists() and (not args.output_dir.is_dir() or any(args.output_dir.iterdir())):
         parser.error('output directory is nonempty; choose a new path to preserve prior runs')
-    if uses_history:
+    if history_ode:
         if args.toy or args.v1_checkpoint is None:
             parser.error(f'{args.model} requires real history pairs and --v1-checkpoint for the frozen comparison')
         if (args.hidden_dim != 32 or args.batch_size != 64 or args.lr != .003 or args.seed != 42
@@ -421,10 +446,10 @@ def main() -> None:
                 or args.epochs > 80 or args.patience != 10 or args.hidden_dim != 32
                 or args.batch_size != 64 or args.lr != 0.003 or args.seed != 42
                 or args.loss_scales != [1., 1., 1., .1, .1]
-                or (args.rtol, args.atol, args.max_step_s) != (
-                    (1e-7, 1e-9, .05) if args.model == 'v1' else (1e-5, 1e-7, .05))):
+                or (not analytic_ctra and (args.rtol, args.atol, args.max_step_s) != (
+                    (1e-7, 1e-9, .05) if args.model == 'v1' else (1e-5, 1e-7, .05)))):
             parser.error('--full-training requires unchanged {} conditions, <=80 epochs, patience 10, no subsampling'.format(args.model.upper()))
-    solver = RKF45(args.rtol, args.atol, args.max_step_s)
+    solver = None if analytic_ctra else RKF45(args.rtol, args.atol, args.max_step_s)
     torch.manual_seed(args.seed)
     torch.use_deterministic_algorithms(True)
     if args.toy:
@@ -437,20 +462,26 @@ def main() -> None:
     if uses_history and (train.history_context is None or val.history_context is None):
         parser.error(f'{args.model} requires both train and validation history datasets')
     if first_heading_frame and (train.first_observed_pose is None or val.first_observed_pose is None):
-        parser.error('v2.1 requires first_observed_pose in both NPZs. '
+        parser.error(f'{args.model} requires first_observed_pose in both NPZs. '
                      'Extract with ctmot.training.extract_nuscenes --model v2.1 into a new directory.')
     if args.full_training and uses_history:
-        validate_v2_full_data((args.train_data, args.val_data), (train, val), args.model)
+        dataset_version = FIRST_HEADING_VERSION if analytic_ctra else args.model
+        validate_v2_full_data((args.train_data, args.val_data), (train, val), dataset_version)
     if args.full_training and args.model == 'v1' and (len(train.initial), len(val.initial)) != (366549, 70835):
         parser.error('Full protocol expects exactly 366549 train and 70835 validation pairs')
     source_counts = {'train': len(train.initial), 'val': len(val.initial)}
     train, train_indices = subset_pairs(train, args.max_train_pairs, args.seed)
     val, val_indices = subset_pairs(val, args.max_val_pairs, args.seed + 1)
-    model_type = HistoryConditionedCTRVDynamics if uses_history else NeuralCTRVDynamics
+    if analytic_ctra:
+        model_type = HistoryConditionedCTRA
+    elif history_ode:
+        model_type = HistoryConditionedCTRVDynamics
+    else:
+        model_type = NeuralCTRVDynamics
     model = model_type(hidden_dim=args.hidden_dim).to(args.device)
     frozen_v1 = None
     reference_info = None
-    if uses_history:
+    if history_ode:
         checkpoint = torch.load(args.v1_checkpoint, map_location='cpu', weights_only=True)
         if checkpoint['model_class'] != 'NeuralCTRVDynamics' or checkpoint['hidden_dim'] != 32:
             raise ValueError('Expected the existing trained 2D V1 checkpoint')
@@ -502,9 +533,16 @@ def main() -> None:
             frozen_v1=reference_info, initialization='fresh PyTorch hidden; zero output weights/bias')
         if first_heading_frame:
             config['training_frame_anchor'] = 'per-window object pose at t_-2, with its box heading as +X'
-        for path in (Path(__file__).resolve().parents[1] / 'models/history_dynamics.py',
+        model_source = 'conditioned_ctra.py' if analytic_ctra else 'history_dynamics.py'
+        for path in (Path(__file__).resolve().parents[1] / 'models' / model_source,
                      Path(__file__).with_name('extract_nuscenes.py').resolve()):
             config['source_sha256'][str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if analytic_ctra:
+        config.update(prediction_method='analytic_ctra', dataset_model_version=FIRST_HEADING_VERSION,
+                      output_layout=['longitudinal_acceleration_m_s2'],
+                      context_policy='MLP evaluated at source time; acceleration and yaw rate fixed for each interval',
+                      nfe_policy='No numerical integration; 0 ODE RHS calls, one MLP forward per batch',
+                      loss_gradient_fields=['x', 'y', 'speed'])
     for path in (args.train_data, args.val_data):
         if path is not None:
             with path.open('rb') as stream:
@@ -526,7 +564,8 @@ def main() -> None:
         progress_every=args.log_every_batches, label='Physical CTRV baseline')
     initial_val, initial_predictions = evaluate(
         model, solver, val, args.batch_size, scales, collect_predictions=True,
-        progress_every=args.log_every_batches, label='Neural ODE baseline')
+        progress_every=args.log_every_batches,
+        label='Zero-acceleration analytic baseline' if analytic_ctra else 'Neural ODE baseline')
     baselines = {'physical_ctrv': physical, 'neural_before': initial_val}
     v1_predictions = None
     if frozen_v1 is not None:
@@ -639,8 +678,8 @@ def main() -> None:
     report['elapsed_seconds'] = time.perf_counter() - started
     write_json(args.output_dir / 'metrics.json', report)
     if uses_history:
-        from ctmot.training.reporting import write_v2_readme
-        write_v2_readme(args.output_dir, config, report, metrics)
+        from ctmot.training.reporting import write_history_readme
+        write_history_readme(args.output_dir, config, report, metrics)
     print('Saved {} | {} | best epochs {}'.format(args.output_dir, report['status'], best_epochs), flush=True)
 
 

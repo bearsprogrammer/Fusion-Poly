@@ -746,3 +746,38 @@ Preflight는 checkpoint SHA-256/epoch/class/입력 차원, 원본 High config와
 2026-12-18 smoke에서 세 모드 모두 39 keyframe과 38 mid를 처리했다. 해당 scene에서 V1은 이전 T3
 출력과 일치했고 Vanilla는 원본의 ID를 재현했으며 최대 수치 차이는 약 4.18e-10이었다. V2 실행의
 Car 예측 3,105건 중 실제 V2 호출은 1,314건이었다. 전체 tracking 및 공식 평가는 사용자 실행 단계다.
+## NN-conditioned Analytic CTRA 학습
+
+`--model nn_conditioned_ctra`는 기존 V2.1의 Car train 345,041쌍, val 66,589쌍을 사용한다.
+V2.1과 동일한 첫 관측 heading 좌표계에서 학습하며, 예측 파일은 global 좌표계로 저장한다.
+MLP(5 → 32 → 1, Tanh, float64)는 source의 speed/yaw rate와 과거 speed/yaw rate/Δt로
+종방향 가속도 하나를 계산한다. Actual Δt 동안 가속도와 yaw rate를 고정한 CTRA 해석식으로 CTRV9를 전이한다.
+해석식은 정지 부근에서 속도가 0을 지나가는 경우도 허용하므로, 감속 샘플의 signed longitudinal velocity를
+검토할 때 이 조건을 고려한다.
+
+Loss와 가중치는 V2.1과 동일하다. Yaw와 yaw rate 오차는 공통 지표에 포함되며 XY와 speed 오차로
+MLP를 학습한다. 최초 검증에서 Physical CTRV와 0 가속도 모델을 같은 행에서 평가한다.
+RKF45 호출과 step 수는 0이며, 연산 시간에 MLP와 해석식 비용이 포함된다.
+
+저장소 루트에서 실행한다. 출력 디렉터리는 새 경로를 사용한다.
+
+```bash
+conda activate ctmot
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+set -o pipefail
+
+python -u -m ctmot.training.train \
+  --model nn_conditioned_ctra --full-training \
+  --train-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1/train_pairs.npz \
+  --val-data Fusion_Poly_EXP/training/nuscenes_gt_history_v2_1/val_pairs.npz \
+  --output-dir Fusion_Poly_EXP/training/nn_conditioned_ctra_full \
+  --device cuda --epochs 80 --patience 10 \
+  --batch-size 64 --lr 0.003 --hidden-dim 32 --seed 42 \
+  --loss-scales 1 1 1 0.1 0.1 \
+  2>&1 | tee /tmp/ctmot_nn_conditioned_ctra_train.log
+```
+
+`metrics.json`, `epochs.csv`, `comparison.csv`, 학습 곡선 및 `final_predictions.npz`를 저장한다.
+`best_loss.pt`, `best_xy.pt`, `best_moving_xy.pt`, `last.pt`를 각각 기록한다.
+CPU에서 소규모 실행을 확인하려면 새 출력 경로를 지정하고 `--full-training`을 빼고
+`--device cpu --epochs 2 --max-train-pairs 512 --max-val-pairs 256`을 사용한다.
